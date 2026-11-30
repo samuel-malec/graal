@@ -2733,6 +2733,7 @@ suite = {
               "name" : "org.graalvm.nativeimage.pointsto",
               "exports" : [
                 "com.oracle.graal.pointsto",
+                "com.oracle.graal.pointsto.absint",
                 "com.oracle.graal.pointsto.api",
                 "com.oracle.graal.pointsto.heap",
                 "com.oracle.graal.pointsto.heap.value",
