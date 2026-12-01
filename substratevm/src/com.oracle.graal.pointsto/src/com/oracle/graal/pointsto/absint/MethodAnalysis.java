@@ -83,8 +83,9 @@ import jdk.vm.ci.meta.TriState;
  * The blocks are visited in reverse postorder. Graal's loops are structured (every loop has a
  * {@link LoopBeginNode} header that dominates it), so the loop nest of the control flow graph
  * gives the iteration order directly. Each loop is iterated until its header's input stops
- * growing, joining for {@link AnalysisLimits#wideningDelay()} rounds and widening after that, and
- * then narrowed for {@link AnalysisLimits#narrowingPasses()} passes. Inner loops are iterated to
+ * growing, joining for {@link AnalysisLimits#wideningDelay()} rounds and widening after that (to the
+ * method's constants for {@link AnalysisLimits#thresholdWidenings()} rounds, then to the ends of
+ * the ranges), and then narrowed for {@link AnalysisLimits#narrowingPasses()} passes. Inner loops are iterated to
  * their own fixpoint in every round of the outer loop.
  * <p>
  * The result is sound when the domain is: every block state, phi value and outcome over-
@@ -147,9 +148,7 @@ public final class MethodAnalysis<V> {
         maxBlockVisits = Math.max(1_000, limits.blockVisitsPerBlock() * blockCount);
         try {
             for (ParameterNode parameter : graph.getNodes(ParameterNode.TYPE)) {
-                V top = semantics.top(parameter);
-                V given = environment.parameter(parameter);
-                definitions.set(parameter, given == null ? top : lattice.meet(given, top));
+                definitions.set(parameter, fromOutside(environment.parameter(parameter), semantics.top(parameter)));
             }
             processRegion(Arrays.asList(cfg.getBlocks()), null);
         } catch (GiveUp e) {
@@ -221,7 +220,7 @@ public final class MethodAnalysis<V> {
             if (rounds >= limits.maxLoopRounds()) {
                 throw new GiveUp("loop at " + loopBegin + " did not stabilise after " + rounds + " rounds");
             }
-            current = rounds <= limits.wideningDelay() ? join(current, next) : widen(current, next);
+            current = rounds <= limits.wideningDelay() ? join(current, next) : widen(current, next, limits.thresholdsFor(rounds - limits.wideningDelay(), thresholds));
             rounds++;
         }
         for (int pass = 0; pass < limits.narrowingPasses(); pass++) {
@@ -419,12 +418,22 @@ public final class MethodAnalysis<V> {
         }
     }
 
+    /**
+     * A value the environment gives, limited to what the node's own stamp allows. The node's top goes
+     * first in the meet, so a value of another kind (a call through a signature-polymorphic method,
+     * for example) is dropped rather than trusted.
+     */
+    private V fromOutside(V given, V top) {
+        return given == null ? top : lattice.meet(top, given);
+    }
+
     private V evaluateFixed(ValueNode node, Evaluator evaluator) {
         V top = semantics.top(node);
-        V value;
         if (node instanceof Invoke invoke) {
-            value = environment.invokeResult(invoke);
-        } else if (evaluator.hasBottomInput(node)) {
+            return fromOutside(environment.invokeResult(invoke), top);
+        }
+        V value;
+        if (evaluator.hasBottomInput(node)) {
             value = semantics.bottom(node);
         } else {
             value = semantics.evaluate(node, evaluator);
@@ -489,10 +498,10 @@ public final class MethodAnalysis<V> {
         return new LoopInput<>(joinStates(List.of(a.state, b.state)), values);
     }
 
-    private LoopInput<V> widen(LoopInput<V> a, LoopInput<V> b) {
+    private LoopInput<V> widen(LoopInput<V> a, LoopInput<V> b, WideningThresholds widenTo) {
         List<V> values = new ArrayList<>(a.phiValues.size());
         for (int i = 0; i < a.phiValues.size(); i++) {
-            values.add(lattice.widen(a.phiValues.get(i), b.phiValues.get(i), thresholds));
+            values.add(lattice.widen(a.phiValues.get(i), b.phiValues.get(i), widenTo));
         }
         EconomicMap<ValueNode, V> widened = null;
         UnmodifiableMapCursor<ValueNode, V> cursor = a.state.narrowed.getEntries();
@@ -502,7 +511,7 @@ public final class MethodAnalysis<V> {
                 if (widened == null) {
                     widened = EconomicMap.create(Equivalence.IDENTITY);
                 }
-                widened.put(cursor.getKey(), lattice.widen(cursor.getValue(), other, thresholds));
+                widened.put(cursor.getKey(), lattice.widen(cursor.getValue(), other, widenTo));
             }
         }
         return new LoopInput<>(widened == null ? State.empty() : new State<>(widened), values);

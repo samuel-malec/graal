@@ -46,7 +46,11 @@ public interface Lattice<V> {
     /** Allows everything that {@code a} or {@code b} allows. */
     V join(V a, V b);
 
-    /** Allows only what both {@code a} and {@code b} allow. */
+    /**
+     * Allows only what both {@code a} and {@code b} allow. If {@code b} describes another kind of
+     * value than {@code a} (it can't, in a correct analysis), the result is {@code a}: callers put
+     * first the value they trust more.
+     */
     V meet(V a, V b);
 
     /**

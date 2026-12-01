@@ -29,6 +29,9 @@ package com.oracle.graal.pointsto.absint;
  * the method's result then says nothing.
  *
  * @param wideningDelay rounds of a loop that only join, before the loop's values are widened
+ * @param thresholdWidenings how many times a value is widened to the method's next constant; after
+ *            that, a bound that still grows goes to the end of its range. Without this, a loop in a
+ *            method with hundreds of constants climbs one constant per round
  * @param narrowingPasses passes over a loop after it stabilised, each of which may make its values
  *            smaller again
  * @param maxLoopRounds rounds of one loop after which the analysis gives up on the method; widening
@@ -37,13 +40,18 @@ package com.oracle.graal.pointsto.absint;
  * @param blockVisitsPerBlock how many times each block may be analyzed on average before the
  *            analysis gives up on the method
  */
-public record AnalysisLimits(int wideningDelay, int narrowingPasses, int maxLoopRounds, int blockVisitsPerBlock) {
+public record AnalysisLimits(int wideningDelay, int thresholdWidenings, int narrowingPasses, int maxLoopRounds, int blockVisitsPerBlock) {
 
-    public static final AnalysisLimits DEFAULT = new AnalysisLimits(2, 2, 100, 100);
+    public static final AnalysisLimits DEFAULT = new AnalysisLimits(2, 3, 2, 100, 100);
 
     public AnalysisLimits {
-        if (wideningDelay < 0 || narrowingPasses < 0 || maxLoopRounds < 1 || blockVisitsPerBlock < 1) {
-            throw new IllegalArgumentException("Invalid limits: " + wideningDelay + ", " + narrowingPasses + ", " + maxLoopRounds + ", " + blockVisitsPerBlock);
+        if (wideningDelay < 0 || thresholdWidenings < 0 || narrowingPasses < 0 || maxLoopRounds < 1 || blockVisitsPerBlock < 1) {
+            throw new IllegalArgumentException("Invalid limits: " + wideningDelay + ", " + thresholdWidenings + ", " + narrowingPasses + ", " + maxLoopRounds + ", " + blockVisitsPerBlock);
         }
+    }
+
+    /** The thresholds for the {@code widenings}-th widening of a value, counting from 1. */
+    public WideningThresholds thresholdsFor(int widenings, WideningThresholds thresholds) {
+        return widenings <= thresholdWidenings ? thresholds : WideningThresholds.NONE;
     }
 }

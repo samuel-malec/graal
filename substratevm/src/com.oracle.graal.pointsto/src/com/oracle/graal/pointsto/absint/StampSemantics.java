@@ -24,6 +24,7 @@
  */
 package com.oracle.graal.pointsto.absint;
 
+import jdk.graal.compiler.core.common.type.AbstractObjectStamp;
 import jdk.graal.compiler.core.common.type.FloatStamp;
 import jdk.graal.compiler.core.common.type.IntegerStamp;
 import jdk.graal.compiler.core.common.type.Stamp;
@@ -211,7 +212,21 @@ public final class StampSemantics implements ValueSemantics<Stamp> {
                 /* Keep a: dropping what b says is always sound. */
                 return a;
             }
-            return a.join(b);
+            Stamp met = a.join(b);
+            if (met.isEmpty() && !a.isEmpty() && !b.isEmpty() && a instanceof AbstractObjectStamp x && b instanceof AbstractObjectStamp y && (excludesArrays(x, y) || excludesArrays(y, x))) {
+                /*
+                 * Graal's join takes "always an array" and an interface type to allow nothing, but
+                 * arrays implement Cloneable and Serializable: a value checked to be Cloneable and
+                 * then cast to an array is an array. Keep a, which is sound.
+                 */
+                return a;
+            }
+            return met;
+        }
+
+        /** Whether {@code array} is always an array and {@code other}'s type is an interface. */
+        private static boolean excludesArrays(AbstractObjectStamp array, AbstractObjectStamp other) {
+            return array.isAlwaysArray() && other.type() != null && other.type().isInterface();
         }
 
         @Override
