@@ -6,6 +6,7 @@
 #
 #   evaluation/cost-javac.sh                                       # 3 rounds of graal and fields
 #   REPEATS=1 CONFIGS="stock graal fields none" evaluation/cost-javac.sh
+#   KILLS_TXT=0 evaluation/cost-javac.sh                          # fields without kills.txt, for timing
 #
 # The configurations are run.sh's: stock (the feature off), graal, fields, none. javac's classes are under com.sun., which isn't
 # the program by default: the builds name them.
@@ -34,7 +35,8 @@ build() {  # configuration, round
     case $config in
         stock)  feature=() ;;
         graal)  flags=(-H:-SideEffectAnalysisNarrowCalls) ;;
-        fields) flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build) ;;
+        fields) flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build)
+                [[ ${KILLS_TXT:-1} == 0 ]] || flags+=(-H:+SideEffectAnalysisWriteKillSets) ;;
         none)   flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
         *) echo "unknown configuration $config (stock, graal, fields, none)" >&2; exit 1 ;;
     esac

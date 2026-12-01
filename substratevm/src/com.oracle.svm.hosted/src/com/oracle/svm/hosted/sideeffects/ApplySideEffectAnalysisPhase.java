@@ -109,6 +109,9 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
 
     /** Whether calls in this method are narrowed, given the only/skip options. */
     private boolean narrowsIn(ResolvedJavaMethod method) {
+        if (only.isEmpty() && skip.isEmpty()) {
+            return true;
+        }
         String name = Names.exportName(method);
         return (only.isEmpty() || only.stream().anyMatch(name::startsWith)) && skip.stream().noneMatch(name::startsWith);
     }

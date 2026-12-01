@@ -9,7 +9,8 @@
 #   stock    the same bundle applied by the same builder without the feature: the control that tells whether a failing build or
 #            image is ours, and what the feature costs when it narrows nothing
 #   graal    the feature on, nothing narrowed: the baseline
-#   fields   every call narrowed to what its callees write, the kill sets worked out in the image builder
+#   fields   every call narrowed to what its callees write, the kill sets worked out in the image builder; with kills.txt
+#            unless KILLS_TXT=0 (writing it names every method: leave it out of timing builds)
 #   none     every call narrowed to the VM's state only: an upper bound on the loads kill sets could free, never sound
 #
 # No configuration models concurrency: every lock and volatile access counts as ordering this thread with another.
@@ -19,7 +20,8 @@ configure() {
     case $1 in
         stock)  flags=() ;;
         graal)  flags=(-H:-SideEffectAnalysisNarrowCalls) ;;
-        fields) flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build) ;;
+        fields) flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build)
+                [[ ${KILLS_TXT:-1} == 0 ]] || flags+=(-H:+SideEffectAnalysisWriteKillSets) ;;
         none)   flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
         *) echo "unknown configuration $1 (stock, graal, fields, none)" >&2; return 1 ;;
     esac

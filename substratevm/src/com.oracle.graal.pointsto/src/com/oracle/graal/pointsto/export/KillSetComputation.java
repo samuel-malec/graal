@@ -24,19 +24,22 @@
  */
 package com.oracle.graal.pointsto.export;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeSet;
+import java.util.Set;
+
+import org.graalvm.word.LocationIdentity;
+
+import com.oracle.graal.pointsto.meta.AnalysisMethod;
 
 /**
  * Computes each method's kill set: the memory that a call to the method may write, including
- * through everything it calls, as {@code kills.txt} lines: the method, a tab, then {@code any} or a
- * comma-separated list of what it writes (field names, array kinds such as {@code int[]},
- * {@code init} if it allocates, and VM locations such as {@code vm:TLAB.top}).
+ * through everything it calls: {@code any}, or a set of fields, array kinds and VM locations, with
+ * {@code init} if it allocates.
  * <p>
  * A method's kill set is {@code any} if it, or anything it may call:
  * <ul>
@@ -49,112 +52,82 @@ import java.util.TreeSet;
  * Otherwise its kill set is the union of its own writes and those of its callees.
  */
 final class KillSetComputation {
-    static final String ANY = "any";
-    static final String INIT = "init";
 
     private KillSetComputation() {
     }
 
-    /** Returns one {@code kills.txt} line per method, sorted by name. */
-    static List<String> lines(PointsToExport.Facts facts) {
-        TreeSet<String> names = new TreeSet<>(facts.analysed);
-        names.addAll(facts.callees.keySet());
-        String[] methods = names.toArray(new String[0]);
-        Map<String, Integer> method = positions(methods);
-
-        // Numbered in name order, so a BitSet lists them sorted.
-        TreeSet<String> partitionNames = new TreeSet<>();
-        for (String m : methods) {
-            partitionNames.addAll(facts.writes.getOrDefault(m, new TreeSet<>()));
-            partitionNames.addAll(facts.vmWrites.getOrDefault(m, new TreeSet<>()));
+    /**
+     * Works out the kill set of every method with facts: one whose graph was read, or whose flows
+     * have calls. The locations are numbered in the order of their names, so each method's set lists
+     * them in that order.
+     */
+    static KillSetTable compute(List<PointsToExport.Facts> all) {
+        PointsToExport.Facts[] known = all.stream().filter(f -> f.analysed || !f.callees.isEmpty()).toArray(PointsToExport.Facts[]::new);
+        int n = known.length;
+        AnalysisMethod[] methods = new AnalysisMethod[n];
+        Map<AnalysisMethod, Integer> method = new HashMap<>(2 * n);
+        for (int m = 0; m < n; m++) {
+            methods[m] = known[m].method;
+            method.put(methods[m], m);
         }
-        partitionNames.add(INIT);
-        String[] partitions = partitionNames.toArray(new String[0]);
-        Map<String, Integer> partition = positions(partitions);
 
-        int[][] callees = new int[methods.length][];
-        boolean[] blocked = new boolean[methods.length];
-        BitSet[] written = new BitSet[methods.length];
-        for (int m = 0; m < methods.length; m++) {
-            String name = methods[m];
-            TreeSet<String> called = facts.callees.getOrDefault(name, new TreeSet<>());
-            callees[m] = withFacts(called, method);
-            boolean callsWithoutFacts = callees[m].length < called.size();
-            blocked[m] = blocks(facts, name, callsWithoutFacts);
-            written[m] = ownWrites(facts, name, partition);
+        Set<Object> written = new HashSet<>();
+        for (PointsToExport.Facts f : known) {
+            written.addAll(f.writes);
+        }
+        written.add(LocationIdentity.init());
+        Object[] locations = written.toArray();
+        String[] names = new String[locations.length];
+        Integer[] order = new Integer[locations.length];
+        for (int l = 0; l < locations.length; l++) {
+            names[l] = StableNames.locationName(locations[l]);
+            order[l] = l;
+        }
+        Arrays.sort(order, (a, b) -> names[a].compareTo(names[b]));
+        Object[] sorted = new Object[locations.length];
+        String[] sortedNames = new String[locations.length];
+        Map<Object, Integer> location = new HashMap<>(2 * locations.length);
+        for (int l = 0; l < order.length; l++) {
+            sorted[l] = locations[order[l]];
+            sortedNames[l] = names[order[l]];
+            location.put(sorted[l], l);
+        }
+        int init = location.get(LocationIdentity.init());
+
+        int[][] callees = new int[n][];
+        boolean[] blocked = new boolean[n];
+        BitSet[] writes = new BitSet[n];
+        for (int m = 0; m < n; m++) {
+            PointsToExport.Facts f = known[m];
+            callees[m] = withFacts(f.callees, method);
+            boolean callsWithoutFacts = callees[m].length < f.callees.size();
+            blocked[m] = f.blocks || callsWithoutFacts;
+            BitSet own = new BitSet(sorted.length);
+            for (Object w : f.writes) {
+                own.set(location.get(w));
+            }
+            if (f.allocates) {
+                own.set(init);
+            }
+            writes[m] = own;
         }
 
         boolean[] any = reaching(callees, blocked);
-        closeOverCallees(callees, any, written);
-
-        List<String> lines = new ArrayList<>(methods.length);
-        for (int m = 0; m < methods.length; m++) {
-            lines.add(line(methods[m], any[m], written[m], partitions));
-        }
-        return lines;
+        closeOverCallees(callees, any, writes);
+        return new KillSetTable(methods, method, any, writes, sorted, sortedNames);
     }
 
-    /** Each name's index in the array. */
-    private static Map<String, Integer> positions(String[] names) {
-        Map<String, Integer> position = new HashMap<>();
-        for (int i = 0; i < names.length; i++) {
-            position.put(names[i], i);
-        }
-        return position;
-    }
-
-    /** The indices of the callees that have collected information, in name order. */
-    private static int[] withFacts(TreeSet<String> called, Map<String, Integer> method) {
+    /** The indices of the callees that have collected information. */
+    private static int[] withFacts(Set<AnalysisMethod> called, Map<AnalysisMethod, Integer> method) {
         int[] ids = new int[called.size()];
         int known = 0;
-        for (String callee : called) {
+        for (AnalysisMethod callee : called) {
             Integer id = method.get(callee);
             if (id != null) {
                 ids[known++] = id;
             }
         }
         return Arrays.copyOf(ids, known);
-    }
-
-    /**
-     * Whether the method itself forces {@code any}: an unknown memory effect, an acquire or a
-     * release, an unresolved call, or a call to a method without collected information.
-     */
-    private static boolean blocks(PointsToExport.Facts facts, String method, boolean callsWithoutFacts) {
-        return !facts.unknown.getOrDefault(method, new TreeSet<>()).isEmpty() ||
-                        !facts.acquires.getOrDefault(method, new TreeSet<>()).isEmpty() ||
-                        !facts.releases.getOrDefault(method, new TreeSet<>()).isEmpty() ||
-                        !facts.unresolved.getOrDefault(method, new TreeSet<>()).isEmpty() || callsWithoutFacts;
-    }
-
-    /** What the method itself writes, as partition indices. */
-    private static BitSet ownWrites(PointsToExport.Facts facts, String method, Map<String, Integer> partition) {
-        BitSet own = new BitSet(partition.size());
-        for (String p : facts.writes.getOrDefault(method, new TreeSet<>())) {
-            own.set(partition.get(p));
-        }
-        for (String p : facts.vmWrites.getOrDefault(method, new TreeSet<>())) {
-            own.set(partition.get(p));
-        }
-        if (facts.allocates.contains(method)) {
-            own.set(partition.get(INIT));
-        }
-        return own;
-    }
-
-    /** Formats one {@code kills.txt} line. */
-    private static String line(String method, boolean any, BitSet written, String[] partitions) {
-        StringBuilder line = new StringBuilder(method).append('\t');
-        if (any) {
-            line.append(ANY);
-        } else {
-            String separator = "";
-            for (int p = written.nextSetBit(0); p >= 0; p = written.nextSetBit(p + 1)) {
-                line.append(separator).append(partitions[p]);
-                separator = ",";
-            }
-        }
-        return line.toString();
     }
 
     /** Marks the blocked methods and every method that may reach one of them through calls. */

@@ -28,13 +28,16 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import com.oracle.graal.pointsto.export.PointsToExport;
+import com.oracle.svm.hosted.meta.HostedField;
+import com.oracle.svm.hosted.meta.HostedMethod;
 
 import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 
 /**
- * Names for methods and fields: the names kills.txt uses, to look kill sets up, and shorter names
- * for the counts.
+ * Names for methods and fields: the names kills.txt uses, for the options that name methods and for
+ * reports, and shorter names for the counts. Image methods and fields are named as the analysis'
+ * ones they come from.
  */
 final class Names {
 
@@ -48,10 +51,11 @@ final class Names {
 
     /**
      * A method's name in kills.txt, e.g. {@code LoadStoreElimination.length(LLoadStoreElimination$Link;)I}.
-     * Lambda classes are named by content, not by the address this build gave them.
+     * Lambda classes are named by content, not by the address this build gave them, once the feature
+     * has named the methods.
      */
     static String exportName(ResolvedJavaMethod method) {
-        return PointsToExport.methodKey(method);
+        return PointsToExport.methodKey(method instanceof HostedMethod hosted ? hosted.getWrapped() : method);
     }
 
     /** A method's short name in the counts, e.g. {@code LoadStoreElimination.length(Link)}. */
@@ -64,7 +68,7 @@ final class Names {
 
     /** A field's name in kills.txt, e.g. {@code Aliasing$Counter.value}; lambda classes by content. */
     static String fieldName(ResolvedJavaField field) {
-        return PointsToExport.fieldName(field);
+        return PointsToExport.fieldName(field instanceof HostedField hosted ? hosted.getWrapped() : field);
     }
 
     /** A class name without its package and enclosing classes. */

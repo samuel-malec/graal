@@ -37,6 +37,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.graalvm.word.LocationIdentity;
+
+import com.oracle.graal.pointsto.meta.AnalysisField;
 import com.oracle.graal.pointsto.meta.AnalysisType;
 
 import jdk.graal.compiler.bytecode.BytecodeStream;
@@ -47,9 +50,11 @@ import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.ResolvedJavaType;
 
 /**
- * Names for methods, fields and array kinds that are the same in every build: the facts and
- * {@code kills.txt} key methods and locations by them. A hidden class (a lambda's, for one) is
- * named by a hash of its code instead of the address the JVM gave it.
+ * Names for methods, fields, array kinds and other locations that are the same in every build, as
+ * {@code kills.txt} writes them; the kill sets list each method's locations in the order of these
+ * names. A hidden class (a lambda's, for one) is named by a hash of its code instead of the address
+ * the JVM gave it: a field's declaring class is hashed when the field is first named, and every
+ * hidden class by {@link #nameHiddenClasses}, which a method's descriptor needs.
  */
 final class StableNames {
 
@@ -66,16 +71,20 @@ final class StableNames {
      */
     private static final Map<String, String> HIDDEN = new ConcurrentHashMap<>();
 
+    /** Forgets the names of an earlier build. */
+    static void forget() {
+        HIDDEN.clear();
+    }
+
     /**
-     * Names each hidden class by a hash of its code, which is the same in every run. Call before
-     * naming anything: names are valid only after this, in the build that ran it.
+     * Names every hidden class by a hash of its code, which is the same in every run. Call before
+     * naming methods: a descriptor may name any hidden class.
      */
     static void nameHiddenClasses(Collection<AnalysisType> types) {
-        HIDDEN.clear();
         for (AnalysisType type : types) {
             Matcher address = HIDDEN_ADDRESS.matcher(type.toJavaName(true));
             if (address.find()) {
-                HIDDEN.put(address.group(), contentHash(type.getWrapped()));
+                HIDDEN.computeIfAbsent(address.group(), a -> contentHash(type.getWrapped()));
             }
         }
     }
@@ -144,10 +153,18 @@ final class StableNames {
     }
 
     /**
-     * A class's name: see {@link #nameHiddenClasses}.
+     * A class's name: see {@link #nameHiddenClasses}. A hidden class of the analysis is hashed here
+     * if it has not been yet.
      */
     static String typeName(ResolvedJavaType type) {
-        return stable(type.toJavaName(true));
+        String name = type.toJavaName(true);
+        if (type instanceof AnalysisType analysisType && name.contains("0x")) {
+            Matcher address = HIDDEN_ADDRESS.matcher(name);
+            if (address.find()) {
+                HIDDEN.computeIfAbsent(address.group(), a -> contentHash(analysisType.getWrapped()));
+            }
+        }
+        return stable(name);
     }
 
     /**
@@ -174,5 +191,20 @@ final class StableNames {
      */
     static String fieldName(ResolvedJavaField field) {
         return typeName(field.getDeclaringClass()) + "." + field.getName();
+    }
+
+    /**
+     * A location's name in {@code kills.txt}: a field's name, an array kind ({@code int[]}),
+     * {@code init}, or {@code vm:} and the name of a VM location ({@code vm:TLAB.top}).
+     */
+    static String locationName(Object location) {
+        if (location instanceof AnalysisField field) {
+            return fieldName(field);
+        }
+        if (location instanceof JavaKind kind) {
+            return arrayPartition(kind);
+        }
+        LocationIdentity identity = (LocationIdentity) location;
+        return identity.isInit() ? "init" : "vm:" + identity;
     }
 }

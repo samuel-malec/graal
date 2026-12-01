@@ -35,7 +35,10 @@ import java.util.List;
 import java.util.ListIterator;
 
 import com.oracle.graal.pointsto.PointsToAnalysis;
+import com.oracle.graal.pointsto.export.KillSetTable;
 import com.oracle.graal.pointsto.export.PointsToExport;
+import com.oracle.graal.pointsto.meta.AnalysisMethod;
+import com.oracle.graal.pointsto.meta.AnalysisUniverse;
 import com.oracle.svm.core.feature.InternalFeature;
 import com.oracle.svm.core.graal.phases.RemoveUnwindPhase;
 import com.oracle.svm.core.util.UserError;
@@ -92,7 +95,7 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<Boolean> SideEffectAnalysis = new HostedOptionKey<>(false);
 
-        @Option(help = "Output directory: the kill sets, per-method counts of what Graal leaves, and the time each step took.", //
+        @Option(help = "Output directory: per-method counts of what Graal leaves, the time each step took, and kills.txt if asked for.", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<String> SideEffectAnalysisOutput = new HostedOptionKey<>("side-effect-analysis");
 
@@ -138,6 +141,10 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                         "so no facts are collected and no kill sets worked out; the image may be wrong and must not be run, only its counts are read.", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<String> SideEffectAnalysisKillSets = new HostedOptionKey<>("build");
+
+        @Option(help = "Also write kills.txt: each method's kill set by name, sorted, to check a build against another. Names every method, which costs time.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<Boolean> SideEffectAnalysisWriteKillSets = new HostedOptionKey<>(false);
     }
 
     private final Path out = Path.of(Options.SideEffectAnalysisOutput.getValue());
@@ -145,6 +152,8 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     private final boolean narrow = Options.SideEffectAnalysisNarrowCalls.getValue();
     private final boolean overwrittenStores = Options.SideEffectAnalysisEliminateOverwrittenStores.getValue();
     private final String killSetsBy = Options.SideEffectAnalysisKillSets.getValue();
+    private final boolean writeKillSets = Options.SideEffectAnalysisWriteKillSets.getValue();
+    private final String lie = Options.SideEffectAnalysisClaimWritesNothing.getValue();
     private final List<String> only = prefixes(Options.SideEffectAnalysisOnlyMethods.getValue());
     private final List<String> skip = prefixes(Options.SideEffectAnalysisSkipMethods.getValue());
     private final String label = !Options.SideEffectAnalysisLabel.getValue().isEmpty() ? Options.SideEffectAnalysisLabel.getValue()
@@ -153,6 +162,9 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     private final StepTimes times = new StepTimes();
     private final KillSets killSets = new KillSets(program, Options.SideEffectAnalysisKillVMState.getValue(), Options.SideEffectAnalysisKillPlatformFields.getValue());
     private final CompiledCodeCounts counts = new CompiledCodeCounts(program);
+    /** Methods that share a name in kills.txt, for timings.txt; -1 if kills.txt was not written. */
+    private int sharedNames = -1;
+    private int methodsSharingNames;
 
     @Override
     public boolean isInConfiguration(IsInConfigurationAccess access) {
@@ -187,23 +199,39 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         }
         FeatureImpl.AfterAnalysisAccessImpl impl = (FeatureImpl.AfterAnalysisAccessImpl) access;
         PointsToAnalysis bb = (PointsToAnalysis) impl.getBigBang();
+        AnalysisUniverse universe = impl.getUniverse();
         long start = System.nanoTime();
         boolean compiled = true; // the image is compiled next, so a call without targets can never execute
-        List<String> kills = PointsToExport.killSets(bb, impl.getUniverse(), compiled);
+        KillSetTable table = PointsToExport.killSets(bb, universe, compiled);
         PointsToExport.stopRecording(bb);
         times.time("export", start);
         PointsToExport.STEP_NANOS.forEach((step, stepNanos) -> times.add("export: " + step, stepNanos));
-        try {
-            Files.createDirectories(out);
-            // kills.txt: what each method may write, for the check of a build and for scripts that read it after the build.
-            Files.write(out.resolve("kills.txt"), kills);
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+        killSets.read(table);
+        if (writeKillSets || !lie.isEmpty() || !only.isEmpty() || !skip.isEmpty()) {
+            // Only these name methods; the kill sets themselves need no names.
+            start = System.nanoTime();
+            PointsToExport.nameMethods(universe);
+            times.time("names", start);
         }
-        killSets.read(kills);
-        String lie = Options.SideEffectAnalysisClaimWritesNothing.getValue();
+        if (writeKillSets) {
+            start = System.nanoTime();
+            KillSetTable.KillsText text = table.lines();
+            try {
+                Files.createDirectories(out);
+                Files.write(out.resolve("kills.txt"), text.lines());
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            sharedNames = text.sharedNames();
+            methodsSharingNames = text.methodsSharingNames();
+            times.time("kills.txt", start);
+        }
         if (!lie.isEmpty()) {
-            killSets.claimWritesNothing(lie);
+            for (AnalysisMethod method : universe.getMethods()) {
+                if (PointsToExport.methodKey(method).equals(lie)) {
+                    killSets.claimWritesNothing(method);
+                }
+            }
         }
     }
 
@@ -260,6 +288,12 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         StringBuilder timings = new StringBuilder("# step\tseconds\truns (the facts and kill sets once, a phase once per graph, summed over the compiler's threads)\n");
         times.appendTo(timings);
         timings.append(String.format("# %d methods with facts%n", killSets.methodsWithFacts()));
+        if (PointsToExport.unknownFields() > 0) {
+            timings.append(String.format("# %d writes of a field the analysis has not: their methods kill everything%n", PointsToExport.unknownFields()));
+        }
+        if (sharedNames > 0) {
+            timings.append(String.format("# kills.txt: %d names shared by %d methods (hidden classes with the same code), each on one line%n", sharedNames, methodsSharingNames));
+        }
         if (narrow && killSetsBy.equals("none")) {
             timings.append(String.format("# every call kills only the VM's state: an upper bound for counting loads, not sound, the image must not be run%n"));
         }

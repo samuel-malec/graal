@@ -21,7 +21,7 @@ times do not make sources look newer than the builder), then build it there.
 |---|---|---|
 | `stock` | the feature off | the same builder without the side-effect analysis |
 | `graal` | `-H:-SideEffectAnalysisNarrowCalls` | the feature on, nothing narrowed: the baseline whose loads are counted |
-| `fields` | `-H:SideEffectAnalysisKillSets=build` | every call narrowed to the fields and array kinds its callees may write |
+| `fields` | `-H:SideEffectAnalysisKillSets=build` | every call narrowed to the fields and array kinds its callees may write; the scripts add `-H:+SideEffectAnalysisWriteKillSets` (kills.txt, which names every method) unless `KILLS_TXT=0` |
 | `none` | `-H:SideEffectAnalysisKillSets=none` | every call narrowed to the VM's state: an upper bound on the loads, never sound |
 
 No configuration models concurrency: every lock and volatile access counts as ordering this thread with another. `none`'s

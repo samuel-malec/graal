@@ -10,6 +10,7 @@
 #                              # the control: a false claim that the method writes nothing must show in the output
 #   ONLY="graal fields" TAG=sym EXTRA="-H:-DeleteLocalSymbols" ./run.sh Awfy
 #                              # only some of the images, into out/awfy-sym/, with more native-image options
+#   KILLS_TXT=0 ./run.sh Awfy  # the fields image without kills.txt, which names every method: for timing builds
 #
 # The images (ONLY, default "graal fields"):
 #   stock   the same builder without the feature
@@ -73,7 +74,8 @@ for mode in "${MODES[@]}"; do
     case $mode in
         stock)  FEATURE=() ;;
         graal)  FEATURE+=(-H:-SideEffectAnalysisNarrowCalls) ;;
-        fields) FEATURE+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build ${LIE:+"-H:SideEffectAnalysisClaimWritesNothing=$LIE"}) ;;
+        fields) FEATURE+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build ${LIE:+"-H:SideEffectAnalysisClaimWritesNothing=$LIE"})
+                [[ ${KILLS_TXT:-1} == 0 ]] || FEATURE+=(-H:+SideEffectAnalysisWriteKillSets) ;;
         none)   FEATURE+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
     esac
     start=$(date +%s)

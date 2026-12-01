@@ -28,10 +28,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.graalvm.word.LocationIdentity;
 
+import com.oracle.graal.pointsto.export.KillSetTable;
 import com.oracle.graal.pointsto.export.PointsToExport;
+import com.oracle.graal.pointsto.meta.AnalysisField;
+import com.oracle.graal.pointsto.meta.AnalysisMethod;
 import com.oracle.svm.core.graal.snippets.SubstrateAllocationSnippets;
 import com.oracle.svm.core.thread.SafepointCheckCounter;
 import com.oracle.svm.hosted.meta.HostedField;
@@ -44,8 +49,8 @@ import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.vm.ci.meta.JavaKind;
 
 /**
- * Turns kills.txt (what each method may write, including through its callees) into Graal locations.
- * A call kills the union of what its possible callees may write.
+ * Turns the kill sets ({@link KillSetTable}: what each method may write, including through its
+ * callees) into Graal locations. A call kills the union of what its possible callees may write.
  * <p>
  * Every narrowed call also kills the VM state that a safepoint in a callee may change, as Native
  * Image's own safepoints do; see {@link SideEffectAnalysisFeature}.
@@ -54,14 +59,14 @@ final class KillSets {
     private final String program;
     private final boolean vm;
     private final boolean platform;
-    /** Method name and descriptor to the partitions it may write; a missing method may write anything. */
-    private final Map<String, List<String>> written = new HashMap<>();
-    /** The image's fields by name, to build Graal locations from the names in kills.txt. */
-    private final Map<String, HostedField> fields = new HashMap<>();
+    /** What each method may write; null until {@link #read}. */
+    private KillSetTable table;
+    /** Methods claimed to write nothing (test only), whatever the table says. */
+    private final Set<AnalysisMethod> claimedNothing = ConcurrentHashMap.newKeySet();
+    /** The Graal locations of each field of the image; a field not in the image is not here, and kills nothing. */
+    private final Map<AnalysisField, List<LocationIdentity>> fields = new HashMap<>();
     /** The VM state every narrowed call kills. */
     private final List<LocationIdentity> vmState = new ArrayList<>();
-    /** Number of lines in kills.txt, for timings.txt. */
-    private long methodsWithFacts;
     /**
      * Upper bound, never sound: every call kills only {@link #killedByEveryCall()}, whatever its
      * callees write.
@@ -80,45 +85,43 @@ final class KillSets {
         this.platform = platform;
     }
 
-    /** Reads kills.txt: per line the method, a tab, and its partitions or {@code any}. */
-    void read(List<String> kills) {
-        for (String line : kills) {
-            methodsWithFacts++;
-            String[] parts = line.split("\t", -1);
-            if (!parts[1].equals("any")) {
-                written.put(parts[0], parts[1].isEmpty() ? List.of() : List.of(parts[1].split(",")));
-            }
-        }
+    /** Takes the kill sets worked out after the analysis. */
+    void read(KillSetTable kills) {
+        this.table = kills;
     }
 
     /**
      * Upper bound for a measurement, never sound: no call writes a field or an array, only the VM's
      * state that every narrowed call kills stays. Counts what the kill sets could free at most, and
-     * needs no facts and no list of kill sets. The image may be wrong and must not be run.
+     * needs no facts and no kill sets. The image may be wrong and must not be run.
      */
     void writeNothing() {
         writeNothing = true;
     }
 
     /** Test only: claims that a method writes nothing, so a wrong answer shows in the program's output. */
-    void claimWritesNothing(String method) {
-        written.put(method, List.of());
+    void claimWritesNothing(AnalysisMethod method) {
+        claimedNothing.add(method);
     }
 
-    /** Number of methods in kills.txt, {@code any} included. */
+    /** Number of methods with kill sets, {@code any} included. */
     long methodsWithFacts() {
-        return methodsWithFacts;
+        return table == null ? 0 : table.size();
     }
 
-    /** Looks up the image's fields (Graal locations are built from them) and collects the VM state. */
+    /** Makes the Graal locations of the image's fields and collects the VM state. */
     void useImage(HostedUniverse universe) {
+        HostedField sessionState = null;
         for (HostedField field : universe.getFields()) {
-            fields.put(Names.fieldName(field), field);
+            boolean killed = platform || PointsToExport.isProgramClass(field.getDeclaringClass().toJavaName(true), program);
+            fields.put(field.getWrapped(), killed ? List.of(new FieldLocationIdentity(field)) : List.of());
+            if (field.getName().equals("state") && field.getDeclaringClass().toJavaName(true).equals("jdk.internal.foreign.MemorySessionImpl")) {
+                sessionState = field;
+            }
         }
         // What Native Image's safepoint kills (SafepointSnippets).
         vmState.addAll(List.of(SubstrateAllocationSnippets.GC_LOCATIONS));
         vmState.add(SafepointCheckCounter.getLocationIdentity());
-        HostedField sessionState = fields.get("jdk.internal.foreign.MemorySessionImpl.state");
         if (sessionState != null) {
             vmState.add(new FieldLocationIdentity(sessionState));
         }
@@ -149,12 +152,16 @@ final class KillSets {
         }
         List<LocationIdentity> all = new ArrayList<>();
         for (HostedMethod callee : callees) {
-            List<String> partitions = written.get(Names.exportName(callee));
-            if (partitions == null) {
+            AnalysisMethod analysed = callee.getWrapped();
+            if (claimedNothing.contains(analysed)) {
+                continue;
+            }
+            Object[] writes = table == null ? null : table.writes(analysed);
+            if (writes == null) {
                 return null;
             }
-            for (String partitionWritten : partitions) {
-                List<LocationIdentity> locations = locations(partitionWritten);
+            for (Object written : writes) {
+                List<LocationIdentity> locations = locations(written);
                 if (locations == null) {
                     return null;
                 }
@@ -164,44 +171,22 @@ final class KillSets {
         return all.toArray(new LocationIdentity[0]);
     }
 
-    /** The Graal locations for a name in kills.txt: a field, an array kind or a VM location. */
-    private List<LocationIdentity> locations(String partition) {
-        if (partition.equals("init")) {
-            return List.of(); // the callee initializes what it allocates itself; see SideEffectAnalysisFeature
+    /** The Graal locations for a location of the kill sets: a field, the elements of an array kind, or a VM location; null for anything. */
+    private List<LocationIdentity> locations(Object written) {
+        if (written instanceof AnalysisField field) {
+            return fields.getOrDefault(field, List.of()); // not in the image, so nothing to kill (or the platform-field kill is disabled for testing)
         }
-        if (partition.startsWith("vm:")) {
-            LocationIdentity location = PointsToExport.VM_LOCATIONS.get(partition);
-            return !vm ? List.of() : location != null ? List.of(location) : null; // null: not a VM location known to this build, so anything
+        if (written instanceof JavaKind kind) {
+            // Byte stands for boolean arrays too.
+            return kind == JavaKind.Byte ? List.of(NamedLocationIdentity.getArrayLocation(JavaKind.Byte), NamedLocationIdentity.getArrayLocation(JavaKind.Boolean))
+                            : List.of(NamedLocationIdentity.getArrayLocation(kind));
         }
-        if (partition.endsWith("[]")) {
-            return arrayKinds(partition).stream().map(NamedLocationIdentity::getArrayLocation).toList();
+        if (written instanceof LocationIdentity location) {
+            if (location.isInit()) {
+                return List.of(); // the callee initializes what it allocates itself; see SideEffectAnalysisFeature
+            }
+            return vm ? List.of(location) : List.of();
         }
-        HostedField field = fields.get(partition);
-        if (field == null || (!platform && !PointsToExport.isProgramClass(field.getDeclaringClass().toJavaName(true), program))) {
-            return List.of(); // not accessed in the image, so nothing to kill (or the platform-field kill is disabled for testing)
-        }
-        return List.of(new FieldLocationIdentity(field));
-    }
-
-    /** The element kinds of an array partition name; {@code byte[]} also stands for {@code boolean[]}. */
-    private static List<JavaKind> arrayKinds(String partition) {
-        return switch (partition) {
-            case "byte[]" -> List.of(JavaKind.Byte, JavaKind.Boolean);
-            case "Object[]" -> List.of(JavaKind.Object);
-            default -> List.of(JavaKind.fromJavaClass(primitive(partition.substring(0, partition.length() - 2))));
-        };
-    }
-
-    /** The class of a primitive type, by name. */
-    private static Class<?> primitive(String name) {
-        return switch (name) {
-            case "char" -> char.class;
-            case "short" -> short.class;
-            case "int" -> int.class;
-            case "long" -> long.class;
-            case "float" -> float.class;
-            case "double" -> double.class;
-            default -> throw new IllegalArgumentException("Not an array kind: " + name);
-        };
+        return null;
     }
 }
