@@ -25,9 +25,7 @@
 package com.oracle.graal.pointsto.flow.context.object;
 
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
@@ -188,21 +186,6 @@ public class AnalysisObject implements Comparable<AnalysisObject> {
 
     public ArrayElementsTypeStore getArrayElementsTypeStore() {
         return arrayElementsTypeStore;
-    }
-
-    /**
-     * The field type stores that already exist for this object, without creating new ones. A field
-     * that no access reached has no store and holds nothing.
-     */
-    public List<FieldTypeStore> getExistingInstanceFieldTypeStores() {
-        AtomicReferenceArray<FieldTypeStore> stores = instanceFieldsTypeStore;
-        List<FieldTypeStore> existing = new ArrayList<>();
-        for (int i = 0; stores != null && i < stores.length(); i++) {
-            if (stores.get(i) != null) {
-                existing.add(stores.get(i));
-            }
-        }
-        return existing;
     }
 
     /** Returns the array elements type flow corresponding to an analysis object of array type. */

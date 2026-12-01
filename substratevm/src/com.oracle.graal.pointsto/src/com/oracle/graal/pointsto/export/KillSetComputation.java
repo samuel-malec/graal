@@ -30,22 +30,19 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
  * Computes each method's kill set: the memory that a call to the method may write, including
- * through everything it calls. This is the in-builder version of the Python tool's
- * {@code effects.kills} (per-field partitions only) and produces the same {@code kills.txt}
- * lines: the method, a tab, then {@code any} or a comma-separated list of what it writes (field
- * names, array kinds such as {@code int[]}, {@code init} if it allocates, and VM locations such as
- * {@code vm:TLAB.top}).
+ * through everything it calls, as {@code kills.txt} lines: the method, a tab, then {@code any} or a
+ * comma-separated list of what it writes (field names, array kinds such as {@code int[]},
+ * {@code init} if it allocates, and VM locations such as {@code vm:TLAB.top}).
  * <p>
  * A method's kill set is {@code any} if it, or anything it may call:
  * <ul>
  * <li>has a memory effect the collected information can't name,</li>
- * <li>synchronizes in a way that may order this thread with another,</li>
+ * <li>acquires or releases (a lock, a volatile access, a fence, an atomic update), which may order
+ * this thread with another,</li>
  * <li>makes a call the points-to analysis could not resolve, or</li>
  * <li>calls a method with no collected information.</li>
  * </ul>
@@ -55,28 +52,17 @@ final class KillSetComputation {
     static final String ANY = "any";
     static final String INIT = "init";
 
-    // Placeholder object names, the same as in the Python tool (signatures.py): an object the
-    // analysis can't name, the "object" of an access whose reference is always null, and the
-    // holder of a class's static fields.
-    private static final String UNKNOWN_OBJECT = "?";
-    private static final String NO_OBJECT = "null";
-    private static final String STATICS = ".<statics>";
-
     private KillSetComputation() {
     }
 
-    /**
-     * Returns one {@code kills.txt} line per method, sorted by name. {@code shared} is the set of
-     * objects another thread may reach, or null if thread escape did not run, in which case every
-     * acquire and release counts as synchronization with another thread.
-     */
-    static List<String> lines(PointsToExport.Facts facts, Set<String> shared) {
+    /** Returns one {@code kills.txt} line per method, sorted by name. */
+    static List<String> lines(PointsToExport.Facts facts) {
         TreeSet<String> names = new TreeSet<>(facts.analysed);
         names.addAll(facts.callees.keySet());
         String[] methods = names.toArray(new String[0]);
         Map<String, Integer> method = positions(methods);
 
-        // Numbered in name order, so a BitSet lists them in the same order as the Python tool.
+        // Numbered in name order, so a BitSet lists them sorted.
         TreeSet<String> partitionNames = new TreeSet<>();
         for (String m : methods) {
             partitionNames.addAll(facts.writes.getOrDefault(m, new TreeSet<>()));
@@ -94,7 +80,7 @@ final class KillSetComputation {
             TreeSet<String> called = facts.callees.getOrDefault(name, new TreeSet<>());
             callees[m] = withFacts(called, method);
             boolean callsWithoutFacts = callees[m].length < called.size();
-            blocked[m] = blocks(facts, name, shared, callsWithoutFacts);
+            blocked[m] = blocks(facts, name, callsWithoutFacts);
             written[m] = ownWrites(facts, name, partition);
         }
 
@@ -131,14 +117,13 @@ final class KillSetComputation {
     }
 
     /**
-     * Whether the method itself forces {@code any} (the same test as {@code effects.kills.blocks}):
-     * an unknown memory effect, synchronization with another thread, an unresolved call, or a call
-     * to a method without collected information.
+     * Whether the method itself forces {@code any}: an unknown memory effect, an acquire or a
+     * release, an unresolved call, or a call to a method without collected information.
      */
-    private static boolean blocks(PointsToExport.Facts facts, String method, Set<String> shared, boolean callsWithoutFacts) {
+    private static boolean blocks(PointsToExport.Facts facts, String method, boolean callsWithoutFacts) {
         return !facts.unknown.getOrDefault(method, new TreeSet<>()).isEmpty() ||
-                        orders(facts.acquires.get(method), facts.locks.get(method), shared) ||
-                        orders(facts.releases.get(method), facts.locks.get(method), shared) ||
+                        !facts.acquires.getOrDefault(method, new TreeSet<>()).isEmpty() ||
+                        !facts.releases.getOrDefault(method, new TreeSet<>()).isEmpty() ||
                         !facts.unresolved.getOrDefault(method, new TreeSet<>()).isEmpty() || callsWithoutFacts;
     }
 
@@ -170,41 +155,6 @@ final class KillSetComputation {
             }
         }
         return line.toString();
-    }
-
-    /**
-     * Whether any of these acquires or releases may synchronize with another thread: one on an
-     * object another thread may reach, or one whose objects are unknown.
-     */
-    @SuppressWarnings("unchecked")
-    private static boolean orders(TreeSet<String> sites, TreeMap<String, Object> locks, Set<String> shared) {
-        if (sites == null) {
-            return false;
-        }
-        for (String site : sites) {
-            if (locks == null || !locks.containsKey(site)) {
-                return true;
-            }
-            Object objects = locks.get(site);
-            if (objects == null) {
-                return true;
-            }
-            for (String object : (List<String>) objects) {
-                if (!object.equals(NO_OBJECT) && isShared(object, shared)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Whether another thread may reach the object (as {@code shared_object} in the Python tool):
-     * true for an unnamed object, for static fields, for an object thread escape found shared, and
-     * for every object when thread escape did not run.
-     */
-    private static boolean isShared(String object, Set<String> shared) {
-        return shared == null || object.equals(UNKNOWN_OBJECT) || object.endsWith(STATICS) || shared.contains(object);
     }
 
     /** Marks the blocked methods and every method that may reach one of them through calls. */
@@ -254,7 +204,7 @@ final class KillSetComputation {
     /**
      * For every method that is not {@code any}, adds the writes of everything it may call. Such a
      * method only calls methods that are not {@code any} either, so those can be skipped. Uses an
-     * iterative Tarjan's algorithm (like the Python tool's {@code close_over_callees}): each
+     * iterative Tarjan's algorithm: each
      * strongly connected component gets one shared set, computed after all the components it
      * calls.
      */

@@ -24,8 +24,8 @@ times do not make sources look newer than the builder), then build it there.
 | `fields` | `-H:SideEffectAnalysisKillSets=build` | every call narrowed to the fields and array kinds its callees may write |
 | `none` | `-H:SideEffectAnalysisKillSets=none` | every call narrowed to the VM's state: an upper bound on the loads, never sound |
 
-Every image the feature builds has `-H:-SideEffectAnalysisThreadEscape`: no configuration models concurrency, so every lock and
-volatile access counts as ordering this thread with another. `none`'s `counts.txt` labels its lines `fields`, as the feature names it.
+No configuration models concurrency: every lock and volatile access counts as ordering this thread with another. `none`'s
+`counts.txt` labels its lines `fields`, as the feature names it.
 
 ## What is where
 
@@ -49,4 +49,4 @@ volatile access counts as ordering this thread with another. `none`'s `counts.tx
 
 Output goes to `out/` here (git ignores it). The scripts were copied from the explicit-effects prototype's `graal-native/` and
 `scripts/` (commit `1db350e`); what needed its Python tool (the images `objects`, `ceiling`, `graal-dse` and `locks`, the export
-for the token form, thread escape) was left out.
+for the token form, thread escape) was left out, and so is the feature's code for it on this branch.

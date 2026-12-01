@@ -35,35 +35,14 @@ public class FieldLocationIdentity extends LocationIdentity implements FormatWit
 
     private final ResolvedJavaField inner;
     private final boolean immutable;
-    /** Restricts this location to some of the field's objects, or null: {@link #getPartition()}. */
-    private final String partition;
 
     public FieldLocationIdentity(ResolvedJavaField inner) {
         this(inner, false);
     }
 
     public FieldLocationIdentity(ResolvedJavaField inner, boolean immutable) {
-        this(inner, immutable, null);
-    }
-
-    public FieldLocationIdentity(ResolvedJavaField inner, boolean immutable, String partition) {
         this.inner = inner;
         this.immutable = immutable;
-        this.partition = partition;
-    }
-
-    /**
-     * Returns the partition this location is restricted to, or null for the whole field.
-     * <p>
-     * A whole-program analysis can prove that two groups of accesses to a field never touch the
-     * same object. Giving each group its own partition makes the locations unequal, so Graal treats
-     * them as different memory. Locations overlap only when they are equal, so within one graph
-     * either every access to a field has a partition or none does. The partition is a plain name so
-     * that locations created separately for the same partition (an access and a call's kill set)
-     * compare equal.
-     */
-    public String getPartition() {
-        return partition;
     }
 
     @Override
@@ -78,7 +57,7 @@ public class FieldLocationIdentity extends LocationIdentity implements FormatWit
         }
         if (obj instanceof FieldLocationIdentity) {
             FieldLocationIdentity fieldLocationIdentity = (FieldLocationIdentity) obj;
-            return inner.equals(fieldLocationIdentity.inner) && immutable == fieldLocationIdentity.immutable && Objects.equals(partition, fieldLocationIdentity.partition);
+            return inner.equals(fieldLocationIdentity.inner) && immutable == fieldLocationIdentity.immutable;
         }
         return false;
     }
@@ -89,11 +68,11 @@ public class FieldLocationIdentity extends LocationIdentity implements FormatWit
 
     @Override
     public int hashCode() {
-        return partition == null ? Objects.hash(inner, immutable) : Objects.hash(inner, immutable, partition);
+        return Objects.hash(inner, immutable);
     }
 
     @Override
     public String toString() {
-        return inner.format("%H.%n") + (partition != null ? "@" + partition : "") + (isImmutable() ? ":immutable" : "");
+        return inner.format("%H.%n") + (isImmutable() ? ":immutable" : "");
     }
 }

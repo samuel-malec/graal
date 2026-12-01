@@ -35,7 +35,6 @@ import jdk.graal.compiler.graph.Node;
 import jdk.graal.compiler.graph.NodeBitMap;
 import jdk.graal.compiler.nodes.AbstractBeginNode;
 import jdk.graal.compiler.nodes.AbstractEndNode;
-import jdk.graal.compiler.nodes.FieldLocationIdentity;
 import jdk.graal.compiler.nodes.FixedNode;
 import jdk.graal.compiler.nodes.GraphState;
 import jdk.graal.compiler.nodes.IfNode;
@@ -68,9 +67,8 @@ import jdk.vm.ci.meta.ResolvedJavaField;
  * exception edge, an allocation (it may throw OutOfMemoryError), a return, an unwind, a
  * deoptimization, or any unknown node.
  * <p>
- * Two accesses whose field locations have different partitions
- * ({@link FieldLocationIdentity#getPartition()}) are taken to touch different objects. Without
- * partitions, any two accesses to one field may touch the same object.
+ * Two accesses to one field through different references are taken to possibly touch the same
+ * object.
  * <p>
  * "The same reference" means the same value. A value defined inside a loop can differ between
  * iterations, so an overwrite reached through a back edge does not count for such a value.
@@ -120,7 +118,7 @@ public class OverwrittenStoreEliminationPhase extends Phase {
         while (!work.isEmpty()) {
             FixedNode node = work.pop();
             if (node instanceof AccessFieldNode access && !access.ordersMemoryAccesses() && (node instanceof StoreFieldNode || node instanceof LoadFieldNode)) {
-                if (!access.field().equals(field) || inOtherPartition(store, access)) {
+                if (!access.field().equals(field)) {
                     push(access.next(), work, seen);
                 } else if (!(node instanceof StoreFieldNode) || !Objects.equals(reference(access), reference)) {
                     return false; // a read, or a store through a reference that may be another object
@@ -158,13 +156,6 @@ public class OverwrittenStoreEliminationPhase extends Phase {
     /** The reference an access goes through, past proxies; null for a static field. */
     private static ValueNode reference(AccessFieldNode access) {
         return access.object() == null ? null : GraphUtil.unproxify(access.object());
-    }
-
-    /** Whether points-to partitions tell the two accesses apart. */
-    private static boolean inOtherPartition(AccessFieldNode store, AccessFieldNode other) {
-        String mine = store.getLocationIdentity() instanceof FieldLocationIdentity location ? location.getPartition() : null;
-        String theirs = other.getLocationIdentity() instanceof FieldLocationIdentity location ? location.getPartition() : null;
-        return mine != null && theirs != null && !mine.equals(theirs);
     }
 
     /**

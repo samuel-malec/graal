@@ -33,7 +33,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -117,12 +116,6 @@ public abstract class PointsToAnalysis extends AbstractAnalysisEngine {
 
     private ConcurrentMap<UnsafeLoadTypeFlow, Boolean> unsafeLoads;
     private ConcurrentMap<UnsafeStoreTypeFlow, Boolean> unsafeStores;
-
-    /**
-     * Parameter flows of root methods. Their callers are unknown, so the analysis injects every
-     * object of the declared parameter type into them. Used by the thread-escape analysis.
-     */
-    private final Set<TypeFlow<?>> rootParameterFlows = ConcurrentHashMap.newKeySet();
 
     /**
      * Optional callback that receives each method's graph right before the analysis builds the
@@ -505,10 +498,6 @@ public abstract class PointsToAnalysis extends AbstractAnalysisEngine {
 
     }
 
-    public Set<TypeFlow<?>> getRootParameterFlows() {
-        return rootParameterFlows;
-    }
-
     public BiConsumer<PointsToAnalysisMethod, StructuredGraph> getGraphListener() {
         return graphListener;
     }
@@ -521,7 +510,6 @@ public abstract class PointsToAnalysis extends AbstractAnalysisEngine {
         if (actualParameterFlow != null && isSupportedJavaKind(declaredParamType.getStorageKind())) {
             if (declaredParamType.getStorageKind() == JavaKind.Object) {
                 TypeFlow<?> initialParameterFlow = declaredParamType.getTypeFlow(this, true);
-                rootParameterFlows.add(actualParameterFlow);
                 initialParameterFlow.addUse(this, actualParameterFlow);
             } else {
                 actualParameterFlow.addState(this, TypeState.anyPrimitiveState());

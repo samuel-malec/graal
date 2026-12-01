@@ -32,8 +32,8 @@ import java.util.concurrent.atomic.LongAdder;
 
 /**
  * The time each step of the analysis took in this build, in nanoseconds, and how often it ran: the
- * export and the tool once, each phase once per graph, summed over the compiler threads. Written
- * to timings.txt together with the export's size.
+ * facts and the kill sets once, each phase once per graph, summed over the compiler threads.
+ * Written to timings.txt.
  */
 final class StepTimes {
     private final Map<String, LongAdder> nanos = new ConcurrentHashMap<>();

@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.graalvm.word.LocationIdentity;
@@ -43,14 +42,12 @@ import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 
 /**
- * Runs right after Native Image's inliners on each of the program's methods. Gives field accesses
- * their partitions, and narrows each call (and the entry of its exception handler) to what its
- * possible callees may write. Inlined code is included: a call's kill set depends on its targets,
+ * Runs right after Native Image's inliners on each of the program's methods. Narrows each call (and
+ * the entry of its exception handler) to what its possible callees may write. Inlined code is included: a call's kill set depends on its targets,
  * not on where the call is.
  */
 final class ApplySideEffectAnalysisPhase extends TimedPhase {
     private final KillSets killSets;
-    private final FieldPartitions partitions;
     private final String program;
     private final List<String> only;
     private final List<String> skip;
@@ -60,10 +57,9 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
      * @param only narrow calls only in methods with these name prefixes; all methods if empty
      * @param skip don't narrow calls in methods with these prefixes
      */
-    ApplySideEffectAnalysisPhase(StepTimes times, KillSets killSets, FieldPartitions partitions, String program, List<String> only, List<String> skip, CompiledCodeCounts counts) {
+    ApplySideEffectAnalysisPhase(StepTimes times, KillSets killSets, String program, List<String> only, List<String> skip, CompiledCodeCounts counts) {
         super(times, "apply");
         this.killSets = killSets;
-        this.partitions = partitions;
         this.program = program;
         this.only = only;
         this.skip = skip;
@@ -76,11 +72,10 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
             return;
         }
         List<String> calls = new ArrayList<>();
-        Set<String> partitioned = partitions.isEmpty() ? Set.of() : partitions.partition(graph, calls);
         boolean narrows = narrowsIn(graph.method());
         for (Node node : graph.getNodes()) {
             if (narrows && node instanceof Invoke invoke && invoke.callTarget() instanceof MethodCallTargetNode target) {
-                LocationIdentity[] locations = killSets.killsOf(target, partitioned);
+                LocationIdentity[] locations = killSets.killsOf(target);
                 if (locations != null) {
                     narrow(invoke, locations);
                     calls.add(String.format("%s kills %s", Names.readableName(target.targetMethod()), shown(locations)));

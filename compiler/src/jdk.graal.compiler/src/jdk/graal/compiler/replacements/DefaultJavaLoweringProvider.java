@@ -37,7 +37,6 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
-import java.util.Objects;
 
 import org.graalvm.word.LocationIdentity;
 
@@ -481,7 +480,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         AddressNode address = createFieldAddress(graph, object, field);
 
         BarrierType barrierType = barrierSet.fieldReadBarrierType(field, getStorageKind(field));
-        ReadNode memoryRead = graph.add(new ReadNode(address, fieldAccessLocation(loadField.getLocationIdentity()),
+        ReadNode memoryRead = graph.add(new ReadNode(address, overrideFieldLocationIdentity(loadField.getLocationIdentity()),
                         loadStamp, barrierType, loadField.getMemoryOrder(), loadField.field(), loadField.trustInjected()));
         ValueNode readValue = implicitLoadConvert(graph, getStorageKind(field), memoryRead);
         loadField.replaceAtUsages(readValue);
@@ -497,7 +496,7 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
         AddressNode address = createFieldAddress(graph, object, field);
 
         BarrierType barrierType = barrierSet.fieldWriteBarrierType(field, getStorageKind(field));
-        WriteNode memoryWrite = graph.add(new WriteNode(address, fieldAccessLocation(storeField.getLocationIdentity()), value, barrierType, storeField.getMemoryOrder()));
+        WriteNode memoryWrite = graph.add(new WriteNode(address, overrideFieldLocationIdentity(storeField.getLocationIdentity()), value, barrierType, storeField.getMemoryOrder()));
         memoryWrite.setStateAfter(storeField.stateAfter());
         graph.replaceFixedWithFixed(storeField, memoryWrite);
     }
@@ -1284,19 +1283,6 @@ public abstract class DefaultJavaLoweringProvider implements LoweringProvider, V
 
     public FieldLocationIdentity overrideFieldLocationIdentity(FieldLocationIdentity fieldIdentity) {
         return fieldIdentity;
-    }
-
-    /**
-     * The location for a lowered field access. {@link #overrideFieldLocationIdentity} (Native
-     * Image overrides it) builds a fresh location from the field and so drops a partition; this
-     * puts the partition back.
-     */
-    private FieldLocationIdentity fieldAccessLocation(FieldLocationIdentity location) {
-        FieldLocationIdentity overridden = overrideFieldLocationIdentity(location);
-        if (location.getPartition() == null || Objects.equals(location.getPartition(), overridden.getPartition())) {
-            return overridden;
-        }
-        return new FieldLocationIdentity(overridden.getField(), overridden.isImmutable(), location.getPartition());
     }
 
     public abstract ValueNode staticFieldBase(StructuredGraph graph, ResolvedJavaField field, LoweringTool tool);

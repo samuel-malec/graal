@@ -63,8 +63,8 @@ import jdk.graal.compiler.nodes.memory.ReadNode;
 
 /**
  * Measurement only: records what reaches the end of the low tier in each of the program's
- * methods. Writes counts.txt (calls, field loads and stores left; calls narrowed, fields
- * partitioned, locks and stores removed), control.txt (control flow), sites.txt (where each
+ * methods. Writes counts.txt (calls, field loads and stores left; calls narrowed and stores
+ * removed), control.txt (control flow), sites.txt (where each
  * access is), shape.txt (graph size and paths) and inlined.txt (the inlining it was built from).
  */
 final class CompiledCodeCounts {
@@ -72,7 +72,7 @@ final class CompiledCodeCounts {
     private static final Pattern HIDDEN_CLASS_ADDRESS = Pattern.compile("/0x[0-9a-f]+");
 
     private final String program;
-    /** Per method: the counts, plus what the phases changed (calls narrowed, fields partitioned, locks and stores removed). */
+    /** Per method: the counts, plus what the phases changed (calls narrowed, stores removed). */
     private final Map<String, String> counts = new ConcurrentHashMap<>();
     private final Map<String, List<String>> changes = new ConcurrentHashMap<>();
     /** Per method: control flow (control.txt), and the position of each field access left, with its inlining and whether it is in a loop (sites.txt). */
@@ -92,7 +92,7 @@ final class CompiledCodeCounts {
         return new CountPhase(times);
     }
 
-    /** Replaces what is listed for a method with the changes a phase made (partitions given, calls narrowed), sorted. */
+    /** Replaces what is listed for a method with the changes a phase made (calls narrowed), sorted. */
     void listChanges(StructuredGraph graph, List<String> sorted) {
         changes.put(Names.readableName(graph.method()), sorted);
     }

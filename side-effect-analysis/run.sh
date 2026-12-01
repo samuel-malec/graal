@@ -69,7 +69,7 @@ for mode in "${MODES[@]}"; do
     mkdir -p "$OUT/$mode"
     # The side-effect analysis is a feature of this tree's image builder (SideEffectAnalysisFeature), switched on and configured
     # with these options; stock leaves it out.
-    FEATURE=(-H:+SideEffectAnalysis -H:SideEffectAnalysisOutput="$OUT/$mode" -H:SideEffectAnalysisProgram="$SCOPE" -H:-SideEffectAnalysisThreadEscape)
+    FEATURE=(-H:+SideEffectAnalysis -H:SideEffectAnalysisOutput="$OUT/$mode" -H:SideEffectAnalysisProgram="$SCOPE")
     case $mode in
         stock)  FEATURE=() ;;
         graal)  FEATURE+=(-H:-SideEffectAnalysisNarrowCalls) ;;

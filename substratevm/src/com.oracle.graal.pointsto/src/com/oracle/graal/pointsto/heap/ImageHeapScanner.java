@@ -107,11 +107,6 @@ public abstract class ImageHeapScanner {
     /** Used when creating a constant for immutable-object registration. */
     public static final ScanReason IMMUTABLE_REGISTRATION = new OtherReason("Constant created for immutable-object registration.");
 
-    /** The image heap snapshot: every reachable object, by type. */
-    public ImageHeap getImageHeap() {
-        return imageHeap;
-    }
-
     public ImageHeapScanner(BigBang bb, ImageHeap heap, AnalysisMetaAccess aMetaAccess, SnippetReflectionProvider aSnippetReflection,
                     ConstantReflectionProvider aConstantReflection, ObjectScanningObserver aScanningObserver, HostedValuesProvider aHostedValuesProvider) {
         this.bb = bb;

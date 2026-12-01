@@ -30,7 +30,7 @@ build() {  # configuration, round
     local config=$1 round=$2 flags=()
     local dir="$HERE/out/javac-cost-$config-r$round"
     local feature=(-H:+UnlockExperimentalVMOptions -H:+SideEffectAnalysis -H:SideEffectAnalysisProgram=com.sun.tools.javac
-                   -H:SideEffectAnalysisOutput="$dir/$config" -H:-SideEffectAnalysisThreadEscape)
+                   -H:SideEffectAnalysisOutput="$dir/$config")
     case $config in
         stock)  feature=() ;;
         graal)  flags=(-H:-SideEffectAnalysisNarrowCalls) ;;

@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.graalvm.word.LocationIdentity;
 
@@ -57,7 +56,7 @@ final class KillSets {
     private final boolean platform;
     /** Method name and descriptor to the partitions it may write; a missing method may write anything. */
     private final Map<String, List<String>> written = new HashMap<>();
-    /** The image's fields by name, to build Graal locations for partitions. */
+    /** The image's fields by name, to build Graal locations from the names in kills.txt. */
     private final Map<String, HostedField> fields = new HashMap<>();
     /** The VM state every narrowed call kills. */
     private final List<LocationIdentity> vmState = new ArrayList<>();
@@ -137,9 +136,9 @@ final class KillSets {
 
     /**
      * What a call may write: the union of the kill sets of all its possible targets, or null for
-     * anything. A field in {@code partitioned} is killed both as a whole and in its partition.
+     * anything.
      */
-    LocationIdentity[] killsOf(MethodCallTargetNode target, Set<String> partitioned) {
+    LocationIdentity[] killsOf(MethodCallTargetNode target) {
         if (writeNothing) {
             return new LocationIdentity[0];
         }
@@ -155,7 +154,7 @@ final class KillSets {
                 return null;
             }
             for (String partitionWritten : partitions) {
-                List<LocationIdentity> locations = locations(partitionWritten, partitioned);
+                List<LocationIdentity> locations = locations(partitionWritten);
                 if (locations == null) {
                     return null;
                 }
@@ -165,14 +164,8 @@ final class KillSets {
         return all.toArray(new LocationIdentity[0]);
     }
 
-    /**
-     * The Graal locations for a name in kills.txt: a field, an array kind, or (with object-field
-     * partitions) a field in one group of objects, e.g. {@code Aliasing$Counter.value@main:199}. A
-     * field that is partitioned in this graph is killed in its partition and also as a whole, because
-     * some phases (read elimination) key field accesses by the field alone. Other fields are killed
-     * whole.
-     */
-    private List<LocationIdentity> locations(String partition, Set<String> partitioned) {
+    /** The Graal locations for a name in kills.txt: a field, an array kind or a VM location. */
+    private List<LocationIdentity> locations(String partition) {
         if (partition.equals("init")) {
             return List.of(); // the callee initializes what it allocates itself; see SideEffectAnalysisFeature
         }
@@ -180,16 +173,14 @@ final class KillSets {
             LocationIdentity location = PointsToExport.VM_LOCATIONS.get(partition);
             return !vm ? List.of() : location != null ? List.of(location) : null; // null: not a VM location known to this build, so anything
         }
-        String whole = partition.contains("@") ? partition.substring(0, partition.indexOf('@')) : partition;
-        if (whole.endsWith("[]")) {
-            return arrayKinds(whole).stream().map(NamedLocationIdentity::getArrayLocation).toList();
+        if (partition.endsWith("[]")) {
+            return arrayKinds(partition).stream().map(NamedLocationIdentity::getArrayLocation).toList();
         }
-        HostedField field = fields.get(whole);
+        HostedField field = fields.get(partition);
         if (field == null || (!platform && !PointsToExport.isProgramClass(field.getDeclaringClass().toJavaName(true), program))) {
             return List.of(); // not accessed in the image, so nothing to kill (or the platform-field kill is disabled for testing)
         }
-        return partitioned.contains(whole) ? List.of(new FieldLocationIdentity(field), new FieldLocationIdentity(field, false, partition))
-                        : List.of(new FieldLocationIdentity(field));
+        return List.of(new FieldLocationIdentity(field));
     }
 
     /** The element kinds of an array partition name; {@code byte[]} also stands for {@code boolean[]}. */

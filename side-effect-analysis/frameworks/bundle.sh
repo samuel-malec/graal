@@ -23,7 +23,7 @@ configure() {
         none)   flags=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
         *) echo "unknown configuration $1 (stock, graal, fields, none)" >&2; return 1 ;;
     esac
-    [[ $1 == stock ]] || flags=(-H:+UnlockExperimentalVMOptions -H:+SideEffectAnalysis -H:SideEffectAnalysisOutput="$2" -H:-SideEffectAnalysisThreadEscape "${flags[@]}")
+    [[ $1 == stock ]] || flags=(-H:+UnlockExperimentalVMOptions -H:+SideEffectAnalysis -H:SideEffectAnalysisOutput="$2" "${flags[@]}")
 }
 
 build_bundle() {  # configuration, bundle, directory, options for native-image

@@ -50,9 +50,9 @@ public abstract class AccessFieldNode extends FixedWithNextNode implements Lower
 
     public static final NodeClass<AccessFieldNode> TYPE = NodeClass.create(AccessFieldNode.class);
     @OptionalInput ValueNode object;
-    protected FieldLocationIdentity location;
+    protected final FieldLocationIdentity location;
     protected final ResolvedJavaField field;
-    protected MemoryOrderMode memoryOrder;
+    protected final MemoryOrderMode memoryOrder;
 
     public ValueNode object() {
         return object;
@@ -97,15 +97,6 @@ public abstract class AccessFieldNode extends FixedWithNextNode implements Lower
     }
 
     /**
-     * Replaces this access's location with another location of the same field, typically one
-     * restricted to a partition ({@link FieldLocationIdentity#getPartition()}).
-     */
-    public void setLocationIdentity(FieldLocationIdentity newLocation) {
-        assert newLocation.getField().equals(field) : newLocation + " is no location of " + field;
-        this.location = newLocation;
-    }
-
-    /**
      * Gets the compiler interface field for this field access.
      *
      * @return the compiler interface field for this field access
@@ -130,14 +121,6 @@ public abstract class AccessFieldNode extends FixedWithNextNode implements Lower
     @Override
     public MemoryOrderMode getMemoryOrder() {
         return memoryOrder;
-    }
-
-    /**
-     * Turns this into a plain access even if the field is volatile. Only valid when no other thread
-     * can reach the object, and only before lowering.
-     */
-    public void makePlain() {
-        this.memoryOrder = MemoryOrderMode.PLAIN;
     }
 
     @Override
