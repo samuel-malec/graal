@@ -38,6 +38,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import com.oracle.graal.pointsto.absint.AnalysisLimits;
+import com.oracle.graal.pointsto.absint.FactApplier;
 import com.oracle.graal.pointsto.absint.Lattice;
 import com.oracle.graal.pointsto.absint.MethodEnvironment;
 import com.oracle.graal.pointsto.absint.MethodResult;
@@ -50,11 +51,15 @@ import jdk.graal.compiler.core.common.type.Stamp;
 import jdk.graal.compiler.core.common.type.StampFactory;
 import jdk.graal.compiler.core.common.type.TypeReference;
 import jdk.graal.compiler.core.test.GraalCompilerTest;
+import jdk.graal.compiler.nodes.DeoptimizeNode;
 import jdk.graal.compiler.nodes.IfNode;
 import jdk.graal.compiler.nodes.Invoke;
+import jdk.graal.compiler.nodes.LogicConstantNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.StructuredGraph.AllowAssumptions;
 import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
+import jdk.vm.ci.meta.DeoptimizationAction;
+import jdk.vm.ci.meta.DeoptimizationReason;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.TriState;
 
@@ -186,6 +191,16 @@ public class ProgramAnalysisTest extends GraalCompilerTest {
             int value = entry(x);
             Assert.assertTrue("entry(" + x + ") returned " + value + ", outside " + returned, returned.contains(value));
         }
+    }
+
+    /** The facts change the graph: addOne's if gets a constant condition. */
+    @Test
+    public void factsFoldTheIf() {
+        MethodResult<Stamp> addOne = new Run(PROGRAM).across.get("addOne");
+        StructuredGraph graph = addOne.cfg().graph;
+        FactApplier.Applied applied = FactApplier.apply(addOne, true, (g, claim) -> g.add(new DeoptimizeNode(DeoptimizationAction.None, DeoptimizationReason.UnreachedCode)));
+        Assert.assertEquals(1, applied.foldedIfs());
+        Assert.assertTrue(graph.getNodes(IfNode.TYPE).first().condition() instanceof LogicConstantNode);
     }
 
     /** Reusing the entries of components whose inputs did not change must change nothing. */

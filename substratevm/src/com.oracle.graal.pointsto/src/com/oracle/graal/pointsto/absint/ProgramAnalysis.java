@@ -861,7 +861,7 @@ public final class ProgramAnalysis<V> {
         }
     }
 
-    /** What a method returns with the current tables: a value, or {@link #UNKNOWN}. */
+    /** What a method returns with the current tables: a value, {@link #NEVER} or {@link #UNKNOWN}. */
     private Object returnOf(Info<V> info) {
         if (info.failed) {
             return UNKNOWN;
@@ -870,6 +870,9 @@ public final class ProgramAnalysis<V> {
             Analyzed<V> analyzed = analyze(info, graph);
             if (analyzed == null || !analyzed.result().isComplete()) {
                 return UNKNOWN;
+            }
+            if (!analyzed.result().returns()) {
+                return NEVER;
             }
             V value = analyzed.result().returnValue();
             /* Null if the method returns nothing: then no caller asks. */
@@ -880,6 +883,10 @@ public final class ProgramAnalysis<V> {
     /** Puts {@code value} into the method's return entry; returns whether the entry changed. */
     @SuppressWarnings("unchecked")
     private boolean applyReturn(Info<V> info, Object value, boolean widen) {
+        if (value == NEVER) {
+            /* The entry stays as it is: an entry no return has reached yet means "never returns". */
+            return false;
+        }
         if (value == UNKNOWN) {
             if (info.returnUnknown) {
                 return false;
@@ -1261,6 +1268,14 @@ public final class ProgramAnalysis<V> {
         @Override
         public String toString() {
             return "unknown";
+        }
+    };
+
+    /** What {@link #returnOf} gives for a method that never returns normally. */
+    private static final Object NEVER = new Object() {
+        @Override
+        public String toString() {
+            return "never returns";
         }
     };
 

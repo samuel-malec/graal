@@ -38,24 +38,32 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.graalvm.collections.EconomicMap;
 import org.graalvm.collections.Equivalence;
 import org.graalvm.collections.MapCursor;
 
 import com.oracle.graal.pointsto.absint.AnalysisLimits;
+import com.oracle.graal.pointsto.absint.FactApplier;
 import com.oracle.graal.pointsto.absint.MethodAnalysis;
 import com.oracle.graal.pointsto.absint.MethodEnvironment;
 import com.oracle.graal.pointsto.absint.MethodResult;
 import com.oracle.graal.pointsto.absint.ProgramAnalysis;
 import com.oracle.graal.pointsto.absint.StampSemantics;
+import com.oracle.graal.pointsto.flow.AnalysisParsedGraph;
 import com.oracle.graal.pointsto.meta.AnalysisMethod;
 import com.oracle.svm.common.meta.MethodVariant;
+import com.oracle.svm.core.UninterruptibleAnnotationUtils;
 import com.oracle.svm.core.feature.InternalFeature;
+import com.oracle.svm.core.graal.nodes.LoweredDeadEndNode;
 import com.oracle.svm.core.imagelayer.ImageLayerBuildingSupport;
 import com.oracle.svm.core.nodes.SubstrateMethodCallTargetNode;
+import com.oracle.svm.core.snippets.SnippetRuntime;
+import com.oracle.svm.core.util.UserError;
 import com.oracle.svm.hosted.FeatureImpl;
 import com.oracle.svm.hosted.analysis.Inflation;
+import com.oracle.svm.hosted.code.SubstrateCompilationDirectives;
 import com.oracle.svm.hosted.meta.HostedMethod;
 import com.oracle.svm.shared.option.AccumulatingLocatableMultiOptionValue;
 import com.oracle.svm.shared.feature.AutomaticallyRegisteredFeature;
@@ -69,8 +77,11 @@ import jdk.graal.compiler.graph.Node;
 import jdk.graal.compiler.nodes.AbstractBeginNode;
 import jdk.graal.compiler.nodes.AbstractFixedGuardNode;
 import jdk.graal.compiler.nodes.BinaryOpLogicNode;
+import jdk.graal.compiler.nodes.ConstantNode;
+import jdk.graal.compiler.nodes.EncodedGraph;
 import jdk.graal.compiler.nodes.FixedNode;
 import jdk.graal.compiler.nodes.FrameState;
+import jdk.graal.compiler.nodes.GraphEncoder;
 import jdk.graal.compiler.nodes.IfNode;
 import jdk.graal.compiler.nodes.Invoke;
 import jdk.graal.compiler.nodes.LogicConstantNode;
@@ -82,6 +93,7 @@ import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.UnaryOpLogicNode;
 import jdk.graal.compiler.nodes.ValueNode;
 import jdk.graal.compiler.nodes.cfg.HIRBlock;
+import jdk.graal.compiler.nodes.extended.ForeignCallNode;
 import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.graal.compiler.options.Option;
 import jdk.graal.compiler.options.OptionStability;
@@ -119,6 +131,11 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         @Option(help = "With AbstractInterpretation, run the analysis across methods a second time without reuse and print where its tables differ from the first: they should not.", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<Boolean> AbstractInterpretationCheckReuse = new HostedOptionKey<>(false);
+
+        @Option(help = "What AbstractInterpretation does with what it finds: report (only print it), check (code found never to run fails with a message if it does run) " +
+                        "or apply (ifs found to always go the same way are folded, code found never to run is removed).", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<String> AbstractInterpretationFacts = new HostedOptionKey<>("report");
     }
 
     @Override
@@ -132,7 +149,10 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         Inflation bb = access.getUniverse().getBigBang();
         long start = System.nanoTime();
         ImageProgram program = new ImageProgram(bb);
-        Report report = new Report(Options.AbstractInterpretationExplain.getValue().values());
+        String facts = Options.AbstractInterpretationFacts.getValue();
+        UserError.guarantee(List.of("report", "check", "apply").contains(facts), "-H:AbstractInterpretationFacts must be report, check or apply, not %s", facts);
+        Applier applier = facts.equals("report") || program.everythingOpen != null ? null : new Applier(bb, facts.equals("apply"));
+        Report report = new Report(Options.AbstractInterpretationExplain.getValue().values(), applier);
         ProgramAnalysis.Limits defaults = ProgramAnalysis.Limits.DEFAULT;
         ProgramAnalysis.Limits limits = new ProgramAnalysis.Limits(defaults.maxPhases(), defaults.wideningDelay(), defaults.roundsPerRecursiveMethod(),
                         Options.AbstractInterpretationReuse.getValue());
@@ -158,6 +178,13 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             for (String difference : differences) {
                 System.out.println("    " + difference);
             }
+        }
+        if (applier != null) {
+            applier.neverCalled(program, analysis);
+            applier.store();
+            applier.print(System.out);
+        } else if (!facts.equals("report")) {
+            System.out.println("  facts not used: " + program.everythingOpen);
         }
     }
 
@@ -299,7 +326,10 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         private final List<ResolvedJavaMethod> neverCalled = Collections.synchronizedList(new ArrayList<>());
         private final List<String> failures = Collections.synchronizedList(new ArrayList<>());
 
-        Report(List<String> explain) {
+        private final Applier applier;
+
+        Report(List<String> explain, Applier applier) {
+            this.applier = applier;
             for (String part : explain) {
                 if (!part.isBlank()) {
                     this.explain.add(part.strip());
@@ -352,6 +382,10 @@ public final class AbstractInterpretationFeature implements InternalFeature {
                     callResults.increment();
                     count(value, environment.invokeResult(invoke), narrowerIntegerResults, constantResults, narrowerOtherResults);
                 }
+            }
+            if (applier != null) {
+                /* Last: this changes the graph the result describes. */
+                applier.apply((AnalysisMethod) method, result);
             }
         }
 
@@ -526,6 +560,86 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             for (String line : sorted.subList(0, Math.min(limit, sorted.size()))) {
                 out.println("  " + label + ": " + line);
             }
+        }
+    }
+
+    /**
+     * Puts the facts into the analyzed graphs, which the compiler compiles: in the final analysis of
+     * each method, on the graph that analysis ran on, then encoded and kept until every analysis is
+     * done. In check mode, code found never to run fails with a message if it runs; in apply mode,
+     * decided ifs get a constant condition and code found never to run becomes a dead end.
+     */
+    private static final class Applier {
+
+        private final Inflation bb;
+        private final boolean apply;
+        private final Map<AnalysisMethod, EncodedGraph> changed = new ConcurrentHashMap<>();
+        private final LongAdder foldedIfs = new LongAdder();
+        private final LongAdder sinks = new LongAdder();
+        private final LongAdder neverCalled = new LongAdder();
+
+        Applier(Inflation bb, boolean apply) {
+            this.bb = bb;
+            this.apply = apply;
+        }
+
+        void apply(AnalysisMethod method, MethodResult<Stamp> result) {
+            if (!result.isComplete()) {
+                return;
+            }
+            FactApplier.Applied applied = FactApplier.apply(result, apply, this::sink);
+            if (applied.changed()) {
+                foldedIfs.add(applied.foldedIfs());
+                sinks.add(applied.sinks());
+                changed.put(method, GraphEncoder.encodeSingleGraph(result.cfg().graph, AnalysisParsedGraph.HOST_ARCHITECTURE));
+            }
+        }
+
+        /** Replaces the bodies of the methods the analysis found never to be called. */
+        void neverCalled(ImageProgram program, ProgramAnalysis<Stamp> analysis) {
+            for (AnalysisMethod method : program.methods()) {
+                if (analysis.parameters(method) == null) {
+                    program.withGraph(method, graph -> {
+                        FactApplier.neverCalled(graph, this::sink);
+                        changed.put(method, GraphEncoder.encodeSingleGraph(graph, AnalysisParsedGraph.HOST_ARCHITECTURE));
+                        return null;
+                    });
+                    neverCalled.increment();
+                }
+            }
+        }
+
+        /** Hands the changed graphs to the compiler; after this, nothing analyzes them again. */
+        void store() {
+            changed.forEach(AnalysisMethod::setAnalyzedGraph);
+        }
+
+        void print(PrintStream out) {
+            if (apply) {
+                out.printf("  facts applied: %,d ifs folded, %,d places made dead ends, %,d never-called methods' bodies removed, in %,d methods%n", foldedIfs.sum(), sinks.sum(),
+                                neverCalled.sum(), changed.size());
+            } else {
+                out.printf("  facts checked: %,d places found never to run fail with a message if they do, and %,d never-called methods, in %,d methods%n", sinks.sum(),
+                                neverCalled.sum(), changed.size());
+            }
+        }
+
+        /**
+         * A dead end; in check mode, a call that fails with the claim first, as strengthening does for
+         * code it found unreachable when assertions are on. Uninterruptible methods may not be able to
+         * reach the heap for the message, so they get the dead end only.
+         */
+        private FixedNode sink(StructuredGraph graph, Supplier<String> claim) {
+            FixedNode deadEnd = graph.add(new LoweredDeadEndNode());
+            if (apply || UninterruptibleAnnotationUtils.isUninterruptible(graph.method()) || SubstrateCompilationDirectives.isRuntimeCompiledMethod(graph.method()) ||
+                            SubstrateCompilationDirectives.singleton().isRegisteredForDeoptTesting(graph.method())) {
+                return deadEnd;
+            }
+            String message = "AbstractInterpretation check failed: " + name(graph.method()) + " ran where " + claim.get();
+            ConstantNode messageNode = ConstantNode.forConstant(bb.getConstantReflectionProvider().forString(message), bb.getMetaAccess(), graph);
+            ForeignCallNode call = graph.add(new ForeignCallNode(SnippetRuntime.UNSUPPORTED_FEATURE, messageNode));
+            call.setNext(deadEnd);
+            return call;
         }
     }
 

@@ -106,8 +106,27 @@ public final class MethodResult<V> {
     }
 
     /**
+     * Whether the method can return normally: some return runs. True if the analysis gave up, false
+     * for a method that always throws, loops forever or calls something that never returns.
+     */
+    public boolean returns() {
+        if (analysis == null) {
+            return true;
+        }
+        for (ReturnNode returnNode : cfg.graph.getNodes(ReturnNode.TYPE)) {
+            HIRBlock block = cfg.blockFor(returnNode);
+            if (analysis.isReachable(block) && analysis.stoppedAfter(block) == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * What the method can return: the join over its reachable returns. Bottom if it never returns
-     * normally. Null if the analysis gave up or the method returns nothing.
+     * normally, though for a method without any return there is no node to make bottom from, so
+     * that is null like for a method that returns nothing: ask {@link #returns()}. Null too if the
+     * analysis gave up.
      */
     public V returnValue() {
         if (analysis == null) {
@@ -127,6 +146,16 @@ public final class MethodResult<V> {
             }
         }
         return result;
+    }
+
+    /**
+     * The node after which nothing in {@code block} runs, though the block itself does: a call that
+     * never returns, a guard that always fails, a node whose value can't exist, or the node before an
+     * {@code if} neither side of which can be taken. Null if the block's end runs, if the block never
+     * runs, or if the analysis gave up.
+     */
+    public FixedNode stopsAfter(HIRBlock block) {
+        return analysis == null || !analysis.isReachable(block) ? null : analysis.stoppedAfter(block);
     }
 
     /** The values of {@code invoke}'s arguments when it runs, or null if unknown or never run. */

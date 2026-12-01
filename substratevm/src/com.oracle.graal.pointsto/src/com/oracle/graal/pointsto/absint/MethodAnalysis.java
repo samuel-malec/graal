@@ -116,6 +116,8 @@ public final class MethodAnalysis<V> {
     /** For blocks that end in an {@link IfNode}: the states going into its two successors. */
     private State<V>[] trueStates;
     private State<V>[] falseStates;
+    /** For blocks that run but stop inside: the node after which nothing in the block runs. */
+    private FixedNode[] stoppedAfter;
 
     private final EconomicMap<IfNode, TriState> outcomes = EconomicMap.create(Equivalence.IDENTITY);
     private final EconomicMap<ReturnNode, V> returns = EconomicMap.create(Equivalence.IDENTITY);
@@ -145,6 +147,7 @@ public final class MethodAnalysis<V> {
         exitStates = (State<V>[]) new State<?>[blockCount];
         trueStates = (State<V>[]) new State<?>[blockCount];
         falseStates = (State<V>[]) new State<?>[blockCount];
+        stoppedAfter = new FixedNode[blockCount];
         maxBlockVisits = Math.max(1_000, limits.blockVisitsPerBlock() * blockCount);
         try {
             for (ParameterNode parameter : graph.getNodes(ParameterNode.TYPE)) {
@@ -357,6 +360,7 @@ public final class MethodAnalysis<V> {
         entryStates[id] = entry;
         trueStates[id] = null;
         falseStates[id] = null;
+        stoppedAfter[id] = null;
         if (entry == null) {
             exitStates[id] = null;
             return;
@@ -376,12 +380,15 @@ public final class MethodAnalysis<V> {
                 if (lattice.isBottom(result) && !(node instanceof WithExceptionNode)) {
                     /* The node never produces a value, so nothing after it in the block runs. */
                     evaluator.markInfeasible();
+                    stoppedAfter[id] = node;
                     break;
                 }
             }
             if (node instanceof AbstractFixedGuardNode guard) {
                 evaluator.refine(guard.condition(), !guard.isNegated());
                 if (evaluator.isInfeasible()) {
+                    /* The guard always fails. */
+                    stoppedAfter[id] = guard;
                     break;
                 }
             }
@@ -403,6 +410,9 @@ public final class MethodAnalysis<V> {
                 outcome = TriState.FALSE;
             } else if (falseStates[id] == null && trueStates[id] != null) {
                 outcome = TriState.TRUE;
+            } else if (trueStates[id] == null && ifNode.predecessor() instanceof FixedNode before) {
+                /* Neither side can be taken: the if itself never runs. */
+                stoppedAfter[id] = before;
             }
             outcomes.put(ifNode, outcome);
         }
@@ -568,6 +578,10 @@ public final class MethodAnalysis<V> {
 
     int maxLoopRounds() {
         return maxLoopRounds;
+    }
+
+    FixedNode stoppedAfter(HIRBlock block) {
+        return stoppedAfter[block.getId()];
     }
 
     V valueAtEntry(ValueNode node, HIRBlock block) {
