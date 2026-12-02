@@ -45,16 +45,18 @@ import com.oracle.graal.pointsto.meta.AnalysisType;
 import jdk.graal.compiler.bytecode.BytecodeStream;
 import jdk.graal.compiler.bytecode.Bytecodes;
 import jdk.vm.ci.meta.JavaKind;
+import jdk.vm.ci.meta.JavaType;
 import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.ResolvedJavaType;
+import jdk.vm.ci.meta.Signature;
 
 /**
  * Names for methods, fields, array kinds and other locations that are the same in every build, as
  * {@code kills.txt} writes them; the kill sets list each method's locations in the order of these
  * names. A hidden class (a lambda's, for one) is named by a hash of its code instead of the address
- * the JVM gave it: a field's declaring class is hashed when the field is first named, and every
- * hidden class by {@link #nameHiddenClasses}, which a method's descriptor needs.
+ * the JVM gave it: a class of the analysis is hashed when a field or method names it first, and every
+ * hidden class by {@link #nameHiddenClasses}.
  */
 final class StableNames {
 
@@ -179,11 +181,29 @@ final class StableNames {
     }
 
     /**
-     * The name and the descriptor: what tells overloads apart.
+     * The name and the descriptor: what tells overloads apart. A hidden class of the analysis that
+     * the descriptor names is hashed here if it has not been yet.
      */
     static String methodKey(ResolvedJavaMethod method) {
-        // An indirect call, as Native Image makes for a C function, names no method.
-        return method == null ? "<indirect>" : methodName(method) + stable(method.getSignature().toMethodDescriptor());
+        if (method == null) { // an indirect call, as Native Image makes for a C function, names no method
+            return "<indirect>";
+        }
+        Signature signature = method.getSignature();
+        String descriptor = signature.toMethodDescriptor();
+        if (descriptor.contains("0x")) {
+            for (int i = 0; i < signature.getParameterCount(false); i++) {
+                nameIfHidden(signature.getParameterType(i, null));
+            }
+            nameIfHidden(signature.getReturnType(null));
+        }
+        return methodName(method) + stable(descriptor);
+    }
+
+    /** Hashes a hidden class of the analysis, or the hidden class an array of the analysis holds, if it has not been yet. */
+    private static void nameIfHidden(JavaType type) {
+        if (type.getElementalType() instanceof AnalysisType element) {
+            typeName(element);
+        }
     }
 
     /**

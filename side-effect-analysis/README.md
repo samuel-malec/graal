@@ -27,6 +27,11 @@ times do not make sources look newer than the builder), then build it there.
 No configuration models concurrency: every lock and volatile access counts as ordering this thread with another. `none`'s
 `counts.txt` labels its lines `fields`, as the feature names it.
 
+`counts.txt`, `control.txt`, `shape.txt`, `sites.txt` and `inlined.txt` name each method as `kills.txt` does: its class with the
+package, its descriptor with the return type, a hidden class by a hash of its code. Methods of hidden classes with the same code
+still share a name and are told apart by `#2`, `#3`, ...; `short-names.txt` lists the short names (`Class.method(Param)`, used
+until 1 Dec 2026, and still in the inlining and the narrowed calls) that stand for several methods.
+
 ## What is where
 
 | Path | What it does |
@@ -43,6 +48,7 @@ No configuration models concurrency: every lock and volatile access counts as or
 | `evaluation/cost.sh`, `cost-javac.sh`, `cost.py`, `cost_programs.py` | What the analysis adds to a build, per stage and step |
 | `evaluation/awfy-repeat.sh` | AWFY's `graal` and `fields` built several times and timed together |
 | `evaluation/counts.py` | Loads, loads in loops, stores and calls each image leaves |
+| `evaluation/short_names.py` | What counts.txt's loads lost while it named methods by their short name (until 1 Dec 2026), from one build's `counts.txt` and `short-names.txt` |
 | `evaluation/stage_times.py` | Native Image's stages, and the analysis' own steps (`timings.txt`) |
 | `evaluation/control_flow.py`, `shape_metrics.py` | Blocks, edges, ifs and loops left, and the loads by place |
 | `evaluation/image_sizes.py`, `scaling.py`, `summarize_builds.py`, `renaissance_report.py`, `barista_compare.py`, `time_javac.py` | Sizes, cost against size, the arms' table, run times and answers |

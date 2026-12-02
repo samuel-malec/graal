@@ -35,9 +35,8 @@ import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 
 /**
- * Names for methods and fields: the names kills.txt uses, for the options that name methods and for
- * reports, and shorter names for the counts. Image methods and fields are named as the analysis'
- * ones they come from.
+ * Names for methods and fields: the names kills.txt and the counts use, and shorter names for
+ * reports. Image methods and fields are named as the analysis' ones they come from.
  */
 final class Names {
 
@@ -50,15 +49,20 @@ final class Names {
     }
 
     /**
-     * A method's name in kills.txt, e.g. {@code LoadStoreElimination.length(LLoadStoreElimination$Link;)I}.
-     * Lambda classes are named by content, not by the address this build gave them, once the feature
-     * has named the methods.
+     * A method's name in kills.txt and the counts, e.g.
+     * {@code LoadStoreElimination.length(LLoadStoreElimination$Link;)I}: two methods share it only
+     * if they are in hidden classes with the same code, as lambda classes are named by content, not
+     * by the address this build gave them.
      */
     static String exportName(ResolvedJavaMethod method) {
         return PointsToExport.methodKey(method instanceof HostedMethod hosted ? hosted.getWrapped() : method);
     }
 
-    /** A method's short name in the counts, e.g. {@code LoadStoreElimination.length(Link)}. */
+    /**
+     * A method's short name, e.g. {@code LoadStoreElimination.length(Link)}: for the inlining and the
+     * narrowed calls in the counts. Methods that differ in the return type, or in the package of their
+     * class or of a parameter's type, share it.
+     */
     static String readableName(ResolvedJavaMethod method) {
         String parameters = IntStream.range(0, method.getSignature().getParameterCount(false))
                         .mapToObj(i -> simpleName(method.getSignature().getParameterType(i, null).toJavaName(true)))

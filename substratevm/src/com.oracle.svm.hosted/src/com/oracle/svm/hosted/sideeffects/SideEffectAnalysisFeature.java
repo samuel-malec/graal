@@ -276,7 +276,9 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     public void afterCompilation(AfterCompilationAccess access) {
         try {
             Files.createDirectories(out);
+            long start = System.nanoTime();
             counts.write(out, label);
+            times.time("write counts (measurement only)", start);
             Files.writeString(out.resolve("timings.txt"), timings());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -294,6 +296,7 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         if (sharedNames > 0) {
             timings.append(String.format("# kills.txt: %d names shared by %d methods (hidden classes with the same code), each on one line%n", sharedNames, methodsSharingNames));
         }
+        counts.notes().forEach(note -> timings.append("# ").append(note).append('\n'));
         if (narrow && killSetsBy.equals("none")) {
             timings.append(String.format("# every call kills only the VM's state: an upper bound for counting loads, not sound, the image must not be run%n"));
         }

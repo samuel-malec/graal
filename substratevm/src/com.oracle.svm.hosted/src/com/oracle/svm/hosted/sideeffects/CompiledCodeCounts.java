@@ -33,12 +33,15 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -60,28 +63,36 @@ import jdk.graal.compiler.nodes.memory.AbstractWriteNode;
 import jdk.graal.compiler.nodes.memory.FloatingReadNode;
 import jdk.graal.compiler.nodes.memory.MemoryAccess;
 import jdk.graal.compiler.nodes.memory.ReadNode;
+import jdk.vm.ci.meta.ResolvedJavaMethod;
 
 /**
  * Measurement only: records what reaches the end of the low tier in each of the program's
  * methods. Writes counts.txt (calls, field loads and stores left; calls narrowed and stores
- * removed), control.txt (control flow), sites.txt (where each
- * access is), shape.txt (graph size and paths) and inlined.txt (the inlining it was built from).
+ * removed), control.txt (control flow), sites.txt (where each access is), shape.txt (graph size
+ * and paths) and inlined.txt (the inlining it was built from), one entry per method under its name
+ * in kills.txt, and short-names.txt (the short names that stand for several methods).
  */
 final class CompiledCodeCounts {
     /** The address at the end of a hidden class's name changes between builds; the content hash before it doesn't. */
     private static final Pattern HIDDEN_CLASS_ADDRESS = Pattern.compile("/0x[0-9a-f]+");
 
     private final String program;
-    /** Per method: the counts, plus what the phases changed (calls narrowed, stores removed). */
-    private final Map<String, String> counts = new ConcurrentHashMap<>();
-    private final Map<String, List<String>> changes = new ConcurrentHashMap<>();
-    /** Per method: control flow (control.txt), and the position of each field access left, with its inlining and whether it is in a loop (sites.txt). */
-    private final Map<String, String> control = new ConcurrentHashMap<>();
-    private final Map<String, List<String>> sites = new ConcurrentHashMap<>();
-    /** Per method: the graph's shape apart from loads and stores, for comparing builds despite inlining and unrolling (shape.txt). */
-    private final Map<String, String> shape = new ConcurrentHashMap<>();
-    /** Per method: the call sites inlined into it, as {@code callee < caller@bci < ...} (inlined.txt), to tell a removed load from one never inlined. */
-    private final Map<String, TreeSet<String>> inlinedSites = new ConcurrentHashMap<>();
+    /** What the low tier left of each of the program's methods. */
+    private final Map<ResolvedJavaMethod, Counted> counted = new ConcurrentHashMap<>();
+    /** Per method: what the phases changed (calls narrowed, stores removed), sorted. */
+    private final Map<ResolvedJavaMethod, List<String>> changes = new ConcurrentHashMap<>();
+    /** Notes on the names for timings.txt, once the counts are written. */
+    private final List<String> notes = new ArrayList<>();
+
+    /**
+     * What the low tier left of one method: its counts (counts.txt), its control flow (control.txt),
+     * the graph's shape apart from loads and stores, for comparing builds despite inlining and
+     * unrolling (shape.txt), the position of each field access left, with its inlining and whether it
+     * is in a loop (sites.txt), and the call sites inlined into it, as
+     * {@code callee < caller@bci < ...}, to tell a removed load from one never inlined (inlined.txt).
+     */
+    private record Counted(String counts, String control, String shape, List<String> sites, TreeSet<String> inlined) {
+    }
 
     CompiledCodeCounts(String program) {
         this.program = program;
@@ -94,12 +105,12 @@ final class CompiledCodeCounts {
 
     /** Replaces what is listed for a method with the changes a phase made (calls narrowed), sorted. */
     void listChanges(StructuredGraph graph, List<String> sorted) {
-        changes.put(Names.readableName(graph.method()), sorted);
+        changes.put(graph.method(), sorted);
     }
 
     /** Adds a phase's changes to what is listed for a method, keeping it sorted. */
     void addChanges(StructuredGraph graph, List<String> more) {
-        changes.merge(Names.readableName(graph.method()), more, (before, added) -> {
+        changes.merge(graph.method(), more, (before, added) -> {
             List<String> all = new ArrayList<>(before);
             all.addAll(added);
             Collections.sort(all);
@@ -107,35 +118,93 @@ final class CompiledCodeCounts {
         });
     }
 
-    /** Writes counts.txt (each method's counts under {@code label}, the build's name, plus the changes), control.txt, shape.txt, inlined.txt and sites.txt. */
-    void write(Path out, String label) throws IOException {
-        StringBuilder text = new StringBuilder();
-        for (Map.Entry<String, String> method : new TreeMap<>(counts).entrySet()) {
-            text.append(method.getKey()).append('\n').append(String.format("    %-10s %s%n", label, method.getValue()));
-            for (String change : changes.getOrDefault(method.getKey(), List.of())) {
-                text.append("        ").append(change).append('\n');
-            }
-        }
-        Files.writeString(out.resolve("counts.txt"), text);
-        writeRows(out.resolve("control.txt"), "# method\tblocks\tcontrol-flow edges\tifs\tswitches and other splits\tloops\tcalls with an exception edge\tdeoptimizations\n", control);
-        writeRows(out.resolve("shape.txt"), "# method\tnodes\tfixed nodes\tlongest path in blocks (back edges cut)\tlongest path in fixed nodes\tdeepest loop\tinlined call sites" +
-                        "\tinlining hash (0 without -H:+TrackNodeSourcePosition)\tif places (each if once, however many copies unrolling made)\tcall places\tifs without a place\n", shape);
-        writeLines(out.resolve("inlined.txt"), "# method\tinlined call site: callee < caller@bci < ... (the callee is the method that was inlined; empty without -H:+TrackNodeSourcePosition)\n",
-                        inlinedSites);
-        writeLines(out.resolve("sites.txt"), "# method\tload or store\tin a loop or not\tfield\tinlining it came through, innermost first (- without -H:+TrackNodeSourcePosition)\n", sites);
+    /** Notes on the names for timings.txt: names and short names several methods share. Empty before {@link #write}. */
+    List<String> notes() {
+        return notes;
     }
 
-    /** Writes one row per method, sorted by name, under a header. */
-    private static void writeRows(Path file, String header, Map<String, String> rows) throws IOException {
+    /**
+     * Writes counts.txt (each method's counts under {@code label}, the build's name, plus the
+     * changes), control.txt, shape.txt, inlined.txt, sites.txt and short-names.txt.
+     */
+    void write(Path out, String label) throws IOException {
+        Map<String, ResolvedJavaMethod> named = names(out);
+        StringBuilder text = new StringBuilder();
+        named.forEach((name, method) -> {
+            text.append(name).append('\n').append(String.format("    %-10s %s%n", label, counted.get(method).counts()));
+            for (String change : changes.getOrDefault(method, List.of())) {
+                text.append("        ").append(change).append('\n');
+            }
+        });
+        Files.writeString(out.resolve("counts.txt"), text);
+        writeRows(out.resolve("control.txt"), "# method\tblocks\tcontrol-flow edges\tifs\tswitches and other splits\tloops\tcalls with an exception edge\tdeoptimizations\n",
+                        named, Counted::control);
+        writeRows(out.resolve("shape.txt"), "# method\tnodes\tfixed nodes\tlongest path in blocks (back edges cut)\tlongest path in fixed nodes\tdeepest loop\tinlined call sites" +
+                        "\tinlining hash (0 without -H:+TrackNodeSourcePosition)\tif places (each if once, however many copies unrolling made)\tcall places\tifs without a place\n",
+                        named, Counted::shape);
+        writeLines(out.resolve("inlined.txt"), "# method\tinlined call site: callee < caller@bci < ... (the callee is the method that was inlined; empty without -H:+TrackNodeSourcePosition)\n",
+                        named, Counted::inlined);
+        writeLines(out.resolve("sites.txt"), "# method\tload or store\tin a loop or not\tfield\tinlining it came through, innermost first (- without -H:+TrackNodeSourcePosition)\n",
+                        named, Counted::sites);
+    }
+
+    /**
+     * Each counted method under its name in kills.txt, sorted by name. Methods that still share one
+     * (in hidden classes with the same code) are told apart by {@code #2}, {@code #3}, ... in the
+     * order of what was counted. Writes short-names.txt: the short names (the counts' names until 1
+     * Dec 2026) that stand for several methods, with their names.
+     */
+    private Map<String, ResolvedJavaMethod> names(Path out) throws IOException {
+        Map<String, List<ResolvedJavaMethod>> byName = new HashMap<>();
+        counted.keySet().forEach(method -> byName.computeIfAbsent(Names.exportName(method), name -> new ArrayList<>()).add(method));
+        Map<String, ResolvedJavaMethod> named = new TreeMap<>();
+        Map<String, TreeSet<String>> byShortName = new TreeMap<>();
+        int sharedNames = 0;
+        int methodsSharingNames = 0;
+        for (Map.Entry<String, List<ResolvedJavaMethod>> entry : byName.entrySet()) {
+            List<ResolvedJavaMethod> methods = entry.getValue();
+            if (methods.size() > 1) {
+                sharedNames++;
+                methodsSharingNames += methods.size();
+                methods.sort(Comparator.comparing(method -> counted.get(method) + "\n" + changes.getOrDefault(method, List.of())));
+            }
+            for (int i = 0; i < methods.size(); i++) {
+                String name = i == 0 ? entry.getKey() : entry.getKey() + "#" + (i + 1);
+                named.put(name, methods.get(i));
+                byShortName.computeIfAbsent(Names.readableName(methods.get(i)), shortName -> new TreeSet<>()).add(name);
+            }
+        }
+        StringBuilder text = new StringBuilder("# short name (the counts' name until 1 Dec 2026: the methods that share one shared a line, which counted only the one compiled last)" +
+                        "\tmethod it stands for, as counts.txt names it\n");
+        int sharedShortNames = 0;
+        int methodsSharingShortNames = 0;
+        for (Map.Entry<String, TreeSet<String>> entry : byShortName.entrySet()) {
+            if (entry.getValue().size() > 1) {
+                sharedShortNames++;
+                methodsSharingShortNames += entry.getValue().size();
+                entry.getValue().forEach(name -> text.append(entry.getKey()).append('\t').append(name).append('\n'));
+            }
+        }
+        Files.writeString(out.resolve("short-names.txt"), text);
+        notes.clear();
+        if (sharedNames > 0) {
+            notes.add(String.format("counts.txt: %d names shared by %d methods (hidden classes with the same code), told apart by #2, #3, ...", sharedNames, methodsSharingNames));
+        }
+        notes.add(String.format("counts.txt: %d methods; %d short names stand for %d of them (short-names.txt)", named.size(), sharedShortNames, methodsSharingShortNames));
+        return named;
+    }
+
+    /** Writes one row per method, in the order of {@code named}, under a header. */
+    private void writeRows(Path file, String header, Map<String, ResolvedJavaMethod> named, Function<Counted, String> row) throws IOException {
         StringBuilder text = new StringBuilder(header);
-        new TreeMap<>(rows).forEach((method, row) -> text.append(method).append('\t').append(row).append('\n'));
+        named.forEach((name, method) -> text.append(name).append('\t').append(row.apply(counted.get(method))).append('\n'));
         Files.writeString(file, text);
     }
 
-    /** Writes any number of rows per method, sorted by name, under a header. */
-    private static void writeLines(Path file, String header, Map<String, ? extends Collection<String>> lines) throws IOException {
+    /** Writes any number of rows per method, in the order of {@code named}, under a header. */
+    private void writeLines(Path file, String header, Map<String, ResolvedJavaMethod> named, Function<Counted, ? extends Collection<String>> lines) throws IOException {
         StringBuilder text = new StringBuilder(header);
-        new TreeMap<>(lines).forEach((method, list) -> list.forEach(line -> text.append(method).append('\t').append(line).append('\n')));
+        named.forEach((name, method) -> lines.apply(counted.get(method)).forEach(line -> text.append(name).append('\t').append(line).append('\n')));
         Files.writeString(file, text);
     }
 
@@ -175,19 +244,16 @@ final class CompiledCodeCounts {
                     deoptimizations++;
                 }
             }
-            String method = Names.readableName(graph.method());
-            counts.put(method, String.format("calls %d   writes %-32s reads %s", calls, show(writes), show(reads)));
             int edges = 0;
             for (HIRBlock block : cfg.getBlocks()) {
                 edges += block.getSuccessorCount();
             }
-            control.put(method, String.join("\t", Integer.toString(cfg.getBlocks().length), Integer.toString(edges), Integer.toString(ifs), Integer.toString(otherSplits),
-                            Integer.toString(cfg.getLoops().size()), Integer.toString(exceptionCalls), Integer.toString(deoptimizations)));
+            String control = String.join("\t", Integer.toString(cfg.getBlocks().length), Integer.toString(edges), Integer.toString(ifs), Integer.toString(otherSplits),
+                            Integer.toString(cfg.getLoops().size()), Integer.toString(exceptionCalls), Integer.toString(deoptimizations));
             accessSites.sort(null);
-            sites.put(method, accessSites);
             TreeSet<String> inlined = inlinedCallSites(graph);
-            inlinedSites.put(method, inlined);
-            shape.put(method, shapeOf(graph, cfg, inlined));
+            counted.put(graph.method(), new Counted(String.format("calls %d   writes %-32s reads %s", calls, show(writes), show(reads)), control,
+                            shapeOf(graph, cfg, inlined), accessSites, inlined));
         }
     }
 
