@@ -44,11 +44,14 @@ import com.oracle.graal.pointsto.absint.ProgramAnalysis;
 import com.oracle.graal.pointsto.absint.StampSemantics;
 
 import jdk.graal.compiler.core.common.CompilationIdentifier;
+import jdk.graal.compiler.core.common.type.IntegerStamp;
 import jdk.graal.compiler.core.common.type.Stamp;
 import jdk.graal.compiler.core.test.GraalCompilerTest;
+import jdk.graal.compiler.nodes.ConstantNode;
 import jdk.graal.compiler.nodes.DeoptimizeNode;
 import jdk.graal.compiler.nodes.FixedNode;
 import jdk.graal.compiler.nodes.Invoke;
+import jdk.graal.compiler.nodes.ReturnNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.graal.compiler.options.OptionValues;
@@ -134,11 +137,42 @@ public class FactApplierTest extends GraalCompilerTest {
         throw new IllegalArgumentException("x = " + x);
     }
 
+    /** The same with a void call: nothing after it runs either. */
+    public static int afterVoidNeverReturns(int x) {
+        if (x > 0) {
+            voidNeverReturns(x);
+            return 1;
+        }
+        return 0;
+    }
+
+    @BytecodeParserNeverInline
+    static void voidNeverReturns(int x) {
+        throw new IllegalArgumentException("x = " + x);
+    }
+
+    /** small's result is in [0, 15]: a value fact for the compiler. */
+    public static int scaledSmall(int x) {
+        int y = small(x);
+        return y * 3 + 1;
+    }
+
+    /** Plus one, for a fact the test makes up. */
+    public static int plusOne(int x) {
+        return x + 1;
+    }
+
+    /** What the made-up fact's check returns when it fails. */
+    private static final int CAUGHT = -12345;
+
     private static final int[] INPUTS = {Integer.MIN_VALUE, -100, -1, 0, 1, 2, 3, 5, 6, 10, 11, 15, 16, 20, 100, 1000, Integer.MAX_VALUE};
 
-    /** Whether decided ifs are folded (apply mode) or get a sink on their dead side (check mode). */
+    /** Whether facts are applied (apply mode) or checked (check mode). */
     private boolean foldIfs = true;
+    /** Whether plusOne gets a made-up fact instead of the analysis' facts. */
+    private boolean madeUp;
     private final Map<String, FactApplier.Applied> applied = new HashMap<>();
+    private final Map<String, Integer> values = new HashMap<>();
 
     @Test
     public void foldedIfsKeepResults() {
@@ -150,9 +184,36 @@ public class FactApplierTest extends GraalCompilerTest {
 
     @Test
     public void deadCodeIsNeverReached() {
-        runAll("deadCase", "afterNeverReturns");
+        runAll("deadCase", "afterNeverReturns", "afterVoidNeverReturns");
         Assert.assertEquals("the dead case", 1, applied.get("deadCase").sinks());
         Assert.assertEquals("after the call", 1, applied.get("afterNeverReturns").sinks());
+        Assert.assertEquals("after the void call", 1, applied.get("afterVoidNeverReturns").sinks());
+    }
+
+    /** Call results given to the compiler as Pi nodes keep the results the same. */
+    @Test
+    public void valueFactsKeepResults() {
+        runAll("scaledSmall", "narrowReturn");
+        Assert.assertEquals(1, (int) values.get("scaledSmall"));
+        Assert.assertEquals(1, (int) values.get("narrowReturn"));
+    }
+
+    /** In check mode, the same facts are checked and hold. */
+    @Test
+    public void checkedValueFactsHold() {
+        foldIfs = false;
+        runAll("scaledSmall", "narrowReturn");
+        Assert.assertEquals(1, (int) values.get("scaledSmall"));
+    }
+
+    /** A wrong fact is caught by its check: "x is in [0, 10]", called with 20. */
+    @Test
+    public void wrongFactIsCaught() {
+        resetCache();
+        madeUp = true;
+        ResolvedJavaMethod method = getResolvedJavaMethod("plusOne");
+        Assert.assertEquals(6, executeActual(method, null, 5).returnValue);
+        Assert.assertEquals(CAUGHT, executeActual(method, null, 20).returnValue);
     }
 
     /** In check mode, the dead sides of decided ifs get a sink instead of being folded. */
@@ -186,6 +247,11 @@ public class FactApplierTest extends GraalCompilerTest {
     @Override
     protected StructuredGraph parseForCompile(ResolvedJavaMethod method, CompilationIdentifier compilationId, OptionValues options) {
         StructuredGraph graph = super.parseForCompile(method, compilationId, options);
+        if (madeUp) {
+            FactApplier.ValueFact fact = new FactApplier.ValueFact(graph.getParameter(0), IntegerStamp.create(32, 0, 10), graph.start(), "x is in [0, 10]");
+            Assert.assertEquals(1, FactApplier.checkValues(List.of(fact), FactApplierTest::caught));
+            return graph;
+        }
         List<ResolvedJavaMethod> methods = new ArrayList<>();
         methods.add(method);
         for (Invoke invoke : graph.getInvokes()) {
@@ -195,6 +261,7 @@ public class FactApplierTest extends GraalCompilerTest {
             }
         }
         List<MethodResult<Stamp>> results = new ArrayList<>();
+        List<MethodEnvironment<Stamp>> environments = new ArrayList<>();
         ProgramAnalysis.Program program = new ProgramAnalysis.Program() {
             @Override
             public List<ResolvedJavaMethod> methods() {
@@ -225,6 +292,7 @@ public class FactApplierTest extends GraalCompilerTest {
             public void acrossMethods(ResolvedJavaMethod m, StructuredGraph analyzed, MethodResult<Stamp> result, MethodEnvironment<Stamp> environment) {
                 if (analyzed == graph) {
                     results.add(result);
+                    environments.add(environment);
                 }
             }
 
@@ -236,8 +304,14 @@ public class FactApplierTest extends GraalCompilerTest {
         new ProgramAnalysis<>(program, StampSemantics.INSTANCE, AnalysisLimits.DEFAULT, ProgramAnalysis.Limits.DEFAULT, listener, false).run();
         Assert.assertEquals("one final analysis of " + method.getName(), 1, results.size());
         Assert.assertTrue("the analysis of " + method.getName() + " gave up", results.get(0).isComplete());
+        List<FactApplier.ValueFact> valueFacts = FactApplier.valueFacts(results.get(0), environments.get(0));
         applied.put(method.getName(), FactApplier.apply(results.get(0), foldIfs, FactApplierTest::unreachedCode));
+        values.put(method.getName(), foldIfs ? FactApplier.applyValues(valueFacts) : FactApplier.checkValues(valueFacts, FactApplierTest::unreachedCode));
         return graph;
+    }
+
+    private static FixedNode caught(StructuredGraph graph, @SuppressWarnings("unused") Supplier<String> claim) {
+        return graph.add(new ReturnNode(ConstantNode.forInt(CAUGHT, graph)));
     }
 
     private static FixedNode unreachedCode(StructuredGraph graph, @SuppressWarnings("unused") Supplier<String> claim) {

@@ -28,17 +28,37 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Supplier;
 
+import jdk.graal.compiler.core.common.type.IntegerStamp;
+import jdk.graal.compiler.core.common.type.Stamp;
 import jdk.graal.compiler.debug.GraalError;
+import jdk.graal.compiler.graph.Node;
 import jdk.graal.compiler.nodes.AbstractMergeNode;
+import jdk.graal.compiler.nodes.BeginNode;
+import jdk.graal.compiler.nodes.ConstantNode;
 import jdk.graal.compiler.nodes.FixedNode;
 import jdk.graal.compiler.nodes.FixedWithNextNode;
+import jdk.graal.compiler.nodes.FrameState;
 import jdk.graal.compiler.nodes.IfNode;
+import jdk.graal.compiler.nodes.Invoke;
+import jdk.graal.compiler.nodes.InvokeWithExceptionNode;
 import jdk.graal.compiler.nodes.LogicConstantNode;
 import jdk.graal.compiler.nodes.LogicNode;
+import jdk.graal.compiler.nodes.NodeView;
+import jdk.graal.compiler.nodes.ParameterNode;
+import jdk.graal.compiler.nodes.PiNode;
 import jdk.graal.compiler.nodes.StartNode;
+import jdk.graal.compiler.nodes.StateSplit;
 import jdk.graal.compiler.nodes.StructuredGraph;
+import jdk.graal.compiler.nodes.ValueNode;
+import jdk.graal.compiler.nodes.calc.AndNode;
+import jdk.graal.compiler.nodes.calc.IntegerBelowNode;
+import jdk.graal.compiler.nodes.calc.IntegerEqualsNode;
+import jdk.graal.compiler.nodes.calc.SubNode;
 import jdk.graal.compiler.nodes.cfg.HIRBlock;
+import jdk.graal.compiler.nodes.extended.BranchProbabilityNode;
+import jdk.graal.compiler.nodes.extended.ValueAnchorNode;
 import jdk.graal.compiler.nodes.util.GraphUtil;
+import jdk.vm.ci.code.CodeUtil;
 
 /**
  * Changes a method's graph to use what {@link MethodAnalysis} proved about it: code proven never to
@@ -53,6 +73,12 @@ import jdk.graal.compiler.nodes.util.GraphUtil;
  * <p>
  * A sink that fails with a message makes a checked mode: if a fact is wrong, the program says so
  * instead of misbehaving. A sink that is a dead end makes the fact an optimization.
+ * <p>
+ * Values are facts too ({@link #valueFacts}): a parameter or call result whose range is narrower
+ * than its stamp. {@link #applyValues} gives the compiler the range as a Pi node, as strengthening
+ * does with what points-to found; {@link #checkValues} puts a check there instead. Only integers:
+ * what the analysis knows about objects (types, null) mostly repeats points-to's facts, which are
+ * in the graphs already.
  */
 public final class FactApplier {
 
@@ -137,6 +163,149 @@ public final class FactApplier {
             }
         }
         return new Applied(foldedIfs, sinks);
+    }
+
+    /**
+     * A value the analysis knows better than the graph: a parameter or a call result, the stamp it
+     * always has, and the node after which that holds (the start, or the call).
+     */
+    public record ValueFact(ValueNode node, IntegerStamp stamp, FixedWithNextNode after, String claim) {
+    }
+
+    /**
+     * The parameters and call results whose ranges the final analysis knows better than their
+     * stamps, found before the graph changes.
+     */
+    public static List<ValueFact> valueFacts(MethodResult<Stamp> result, MethodEnvironment<Stamp> environment) {
+        List<ValueFact> facts = new ArrayList<>();
+        if (!result.isComplete()) {
+            return facts;
+        }
+        StructuredGraph graph = result.cfg().graph;
+        for (ParameterNode parameter : graph.getNodes(ParameterNode.TYPE)) {
+            IntegerStamp fact = narrower(parameter, environment.parameter(parameter));
+            if (fact != null) {
+                facts.add(new ValueFact(parameter, fact, graph.start(), "parameter " + parameter.index() + " is in " + fact));
+            }
+        }
+        for (Node node : graph.getNodes()) {
+            if (node instanceof Invoke invoke && node instanceof ValueNode value && result.arguments(invoke) != null) {
+                IntegerStamp fact = narrower(value, environment.invokeResult(invoke));
+                if (fact != null) {
+                    FixedWithNextNode after = invoke instanceof InvokeWithExceptionNode withException ? (FixedWithNextNode) withException.next() : (FixedWithNextNode) node;
+                    facts.add(new ValueFact(value, fact, after, node + " returned something in " + fact));
+                }
+            }
+        }
+        return facts;
+    }
+
+    /** {@code given} met with the node's own stamp, if that is a narrower integer stamp and the value is used. */
+    private static IntegerStamp narrower(ValueNode node, Stamp given) {
+        if (given == null || !hasValueUsages(node)) {
+            return null;
+        }
+        Stamp own = node.stamp(NodeView.DEFAULT);
+        Stamp fact = StampSemantics.INSTANCE.lattice().meet(own, given);
+        if (!(own instanceof IntegerStamp) || !(fact instanceof IntegerStamp integer) || fact.isEmpty() || fact.equals(own)) {
+            return null;
+        }
+        return integer;
+    }
+
+    private static boolean hasValueUsages(ValueNode node) {
+        for (Node usage : node.usages()) {
+            if (!(usage instanceof FrameState)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Gives each fact to the compiler: a Pi node anchored where the fact starts to hold, or the
+     * constant if the value is one. Returns how many were given.
+     */
+    public static int applyValues(List<ValueFact> facts) {
+        int applied = 0;
+        for (ValueFact fact : facts) {
+            ValueNode node = fact.node();
+            if (!node.isAlive() || !fact.after().isAlive()) {
+                continue;
+            }
+            StructuredGraph graph = node.graph();
+            ValueNode replacement;
+            if (fact.stamp().asConstant() != null) {
+                replacement = ConstantNode.forIntegerBits(fact.stamp().getBits(), fact.stamp().lowerBound(), graph);
+            } else {
+                ValueAnchorNode anchor = graph.add(new ValueAnchorNode());
+                graph.addAfterFixed(fact.after(), anchor);
+                replacement = graph.unique(new PiNode(node, fact.stamp(), anchor));
+            }
+            /* As strengthening does: the anchor's own state keeps the value as it was. */
+            FrameState anchorState = node instanceof StateSplit split ? split.stateAfter() : graph.start().stateAfter();
+            node.replaceAtUsages(replacement, usage -> usage != replacement && usage != anchorState);
+            applied++;
+        }
+        return applied;
+    }
+
+    /**
+     * Checks each fact where it starts to hold: a value outside the fact's range, or with bits its
+     * masks exclude, goes to what {@code sink} makes. Returns how many checks were put in.
+     */
+    public static int checkValues(List<ValueFact> facts, Sink sink) {
+        int checks = 0;
+        for (ValueFact fact : facts) {
+            ValueNode node = fact.node();
+            if (!node.isAlive() || !fact.after().isAlive()) {
+                continue;
+            }
+            for (LogicNode holds : conditions(node, fact.stamp())) {
+                insertCheck(fact.after(), holds, sink, fact::claim);
+                checks++;
+            }
+        }
+        return checks;
+    }
+
+    /** Conditions that hold exactly when {@code value} is within {@code fact}, as far as it is narrower than the value's stamp. */
+    private static List<LogicNode> conditions(ValueNode value, IntegerStamp fact) {
+        StructuredGraph graph = value.graph();
+        IntegerStamp own = (IntegerStamp) value.stamp(NodeView.DEFAULT);
+        int bits = fact.getBits();
+        List<LogicNode> conditions = new ArrayList<>();
+        if (fact.lowerBound() != own.lowerBound() || fact.upperBound() != own.upperBound()) {
+            /* lower <= value <= upper as one unsigned comparison: value - lower |<| upper - lower + 1. */
+            ValueNode offset = SubNode.create(value, ConstantNode.forIntegerBits(bits, fact.lowerBound()), NodeView.DEFAULT);
+            ValueNode width = ConstantNode.forIntegerBits(bits, fact.upperBound() - fact.lowerBound() + 1);
+            conditions.add(graph.addOrUniqueWithInputs(IntegerBelowNode.create(offset, width, NodeView.DEFAULT)));
+        }
+        IntegerStamp ranged = IntegerStamp.create(bits, fact.lowerBound(), fact.upperBound());
+        long mask = CodeUtil.mask(bits);
+        if ((fact.mayBeSet() & ~ranged.mayBeSet()) != 0 || (ranged.mayBeSet() & ~fact.mayBeSet()) != 0) {
+            /* Bits that may not be set are clear. */
+            ValueNode excluded = AndNode.create(value, ConstantNode.forIntegerBits(bits, ~fact.mayBeSet() & mask), NodeView.DEFAULT);
+            conditions.add(graph.addOrUniqueWithInputs(IntegerEqualsNode.create(excluded, ConstantNode.forIntegerBits(bits, 0), NodeView.DEFAULT)));
+        }
+        if (fact.mustBeSet() != ranged.mustBeSet()) {
+            /* Bits that must be set are set. */
+            ValueNode required = AndNode.create(value, ConstantNode.forIntegerBits(bits, fact.mustBeSet()), NodeView.DEFAULT);
+            conditions.add(graph.addOrUniqueWithInputs(IntegerEqualsNode.create(required, ConstantNode.forIntegerBits(bits, fact.mustBeSet()), NodeView.DEFAULT)));
+        }
+        return conditions;
+    }
+
+    /** After {@code after}: if {@code holds}, go on; else go to the sink. */
+    private static void insertCheck(FixedWithNextNode after, LogicNode holds, Sink sink, Supplier<String> claim) {
+        StructuredGraph graph = after.graph();
+        FixedNode next = after.next();
+        after.setNext(null);
+        BeginNode pass = graph.add(new BeginNode());
+        pass.setNext(next);
+        BeginNode fail = graph.add(new BeginNode());
+        fail.setNext(sink.create(graph, claim));
+        after.setNext(graph.add(new IfNode(holds, pass, fail, BranchProbabilityNode.EXTREMELY_FAST_PATH_PROFILE)));
     }
 
     /** Replaces the body of a method that is never called. */

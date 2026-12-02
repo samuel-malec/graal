@@ -514,6 +514,21 @@ public final class ProgramAnalysis<V> {
             }
             return value;
         }
+
+        @Override
+        public boolean invokeReturns(Invoke invoke) {
+            CallSite site = sites.get(invoke.asNode());
+            if (site == null || site.unknown()) {
+                return true;
+            }
+            for (int callee : site.callees()) {
+                /* An entry no return reached is "never returns"; a void method's that returns is unknown. */
+                if (infos[callee].returnUnknown || infos[callee].returned != null) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     private record Analyzed<V>(List<Invoke> invokes, MethodResult<V> result, MethodEnvironment<V> environment) {

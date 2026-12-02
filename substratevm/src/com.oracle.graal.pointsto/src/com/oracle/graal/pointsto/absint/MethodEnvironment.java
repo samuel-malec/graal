@@ -47,6 +47,15 @@ public interface MethodEnvironment<V> {
         return null;
     }
 
+    /**
+     * Whether {@code invoke} can return normally: false if no method it can call ever does. This is
+     * how a void call that never returns stops its caller; for a call with a value, a bottom
+     * {@link #invokeResult} says the same.
+     */
+    default boolean invokeReturns(Invoke invoke) {
+        return true;
+    }
+
     /** Knows nothing: every parameter and call result is just its node's top. */
     static <V> MethodEnvironment<V> unknown() {
         return new MethodEnvironment<>() {

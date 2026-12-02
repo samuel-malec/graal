@@ -318,11 +318,16 @@ public final class MethodAnalysis<V> {
             semantics.refine(switchNode, begin, evaluator);
             return evaluator.result();
         }
-        if (end instanceof WithExceptionNode withException && begin == withException.next() && withException instanceof ValueNode value && hasValue(value)) {
+        if (end instanceof WithExceptionNode withException && begin == withException.next()) {
             /* Normal successor of a call that never returns normally. */
-            V result = definitions.get(value);
-            if (result != null && lattice.isBottom(result)) {
+            if (withException instanceof Invoke invoke && !environment.invokeReturns(invoke)) {
                 return null;
+            }
+            if (withException instanceof ValueNode value && hasValue(value)) {
+                V result = definitions.get(value);
+                if (result != null && lattice.isBottom(result)) {
+                    return null;
+                }
             }
         }
         return exit;
@@ -383,6 +388,12 @@ public final class MethodAnalysis<V> {
                     stoppedAfter[id] = node;
                     break;
                 }
+            }
+            if (node instanceof Invoke invoke && !(node instanceof WithExceptionNode) && !environment.invokeReturns(invoke)) {
+                /* The call never returns, so nothing after it in the block runs. */
+                evaluator.markInfeasible();
+                stoppedAfter[id] = node;
+                break;
             }
             if (node instanceof AbstractFixedGuardNode guard) {
                 evaluator.refine(guard.condition(), !guard.isNegated());

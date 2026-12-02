@@ -385,7 +385,7 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             }
             if (applier != null) {
                 /* Last: this changes the graph the result describes. */
-                applier.apply((AnalysisMethod) method, result);
+                applier.apply((AnalysisMethod) method, result, environment);
             }
         }
 
@@ -576,6 +576,7 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         private final Map<AnalysisMethod, EncodedGraph> changed = new ConcurrentHashMap<>();
         private final LongAdder foldedIfs = new LongAdder();
         private final LongAdder sinks = new LongAdder();
+        private final LongAdder values = new LongAdder();
         private final LongAdder neverCalled = new LongAdder();
 
         Applier(Inflation bb, boolean apply) {
@@ -583,14 +584,18 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             this.apply = apply;
         }
 
-        void apply(AnalysisMethod method, MethodResult<Stamp> result) {
+        void apply(AnalysisMethod method, MethodResult<Stamp> result, MethodEnvironment<Stamp> environment) {
             if (!result.isComplete()) {
                 return;
             }
+            /* The values first: changing the control flow makes the result stale. */
+            List<FactApplier.ValueFact> valueFacts = FactApplier.valueFacts(result, environment);
             FactApplier.Applied applied = FactApplier.apply(result, apply, this::sink);
-            if (applied.changed()) {
+            int valueChanges = apply ? FactApplier.applyValues(valueFacts) : FactApplier.checkValues(valueFacts, this::sink);
+            if (applied.changed() || valueChanges > 0) {
                 foldedIfs.add(applied.foldedIfs());
                 sinks.add(applied.sinks());
+                values.add(valueChanges);
                 changed.put(method, GraphEncoder.encodeSingleGraph(result.cfg().graph, AnalysisParsedGraph.HOST_ARCHITECTURE));
             }
         }
@@ -616,11 +621,11 @@ public final class AbstractInterpretationFeature implements InternalFeature {
 
         void print(PrintStream out) {
             if (apply) {
-                out.printf("  facts applied: %,d ifs folded, %,d places made dead ends, %,d never-called methods' bodies removed, in %,d methods%n", foldedIfs.sum(), sinks.sum(),
-                                neverCalled.sum(), changed.size());
+                out.printf("  facts applied: %,d ifs folded, %,d places made dead ends, %,d integer values given to the compiler, %,d never-called methods' bodies removed, in %,d methods%n",
+                                foldedIfs.sum(), sinks.sum(), values.sum(), neverCalled.sum(), changed.size());
             } else {
-                out.printf("  facts checked: %,d places found never to run fail with a message if they do, and %,d never-called methods, in %,d methods%n", sinks.sum(),
-                                neverCalled.sum(), changed.size());
+                out.printf("  facts checked: %,d places found never to run and %,d conditions on integer values fail with a message if wrong, and %,d never-called methods, in %,d methods%n",
+                                sinks.sum(), values.sum(), neverCalled.sum(), changed.size());
             }
         }
 
