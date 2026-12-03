@@ -38,6 +38,7 @@ final class EliminateOverwrittenStoresPhase extends TimedPhase {
     private final String program;
     private final CompiledCodeCounts counts;
 
+    /** @param counts where the removed stores are listed for counts.txt; null when nothing is counted */
     EliminateOverwrittenStoresPhase(StepTimes times, String program, CompiledCodeCounts counts) {
         super(times, "eliminate overwritten stores");
         this.program = program;
@@ -51,11 +52,13 @@ final class EliminateOverwrittenStoresPhase extends TimedPhase {
         }
         List<String> removed = new ArrayList<>();
         for (StoreFieldNode store : OverwrittenStoreEliminationPhase.overwrittenStores(graph)) {
-            removed.add(String.format("overwritten store to %s at bci %d removed", Names.shortField(Names.fieldName(store.field())),
-                            store.getNodeSourcePosition() != null ? store.getNodeSourcePosition().getBCI() : -1));
+            if (counts != null) {
+                removed.add(String.format("overwritten store to %s at bci %d removed", Names.shortField(Names.fieldName(store.field())),
+                                store.getNodeSourcePosition() != null ? store.getNodeSourcePosition().getBCI() : -1));
+            }
             GraphUtil.removeFixedWithUnusedInputs(store);
         }
-        if (!removed.isEmpty()) {
+        if (counts != null && !removed.isEmpty()) {
             counts.addChanges(graph, removed);
         }
         graph.getDebug().dump(DebugContext.BASIC_LEVEL, graph, "After eliminating overwritten stores");

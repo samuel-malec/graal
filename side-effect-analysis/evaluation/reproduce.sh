@@ -16,20 +16,21 @@
 # models concurrency: every lock and volatile access counts as ordering this thread with another.
 describe() {
     cat <<'EOF'
-loads       loads left by Graal in LoadStoreElimination and in AWFY at the default level: graal, fields, none
-time        AWFY at -O3: graal and fields built 4 times, timed together with an A/A pair; loads left per build
-cost        build time, our steps, peak RSS of AWFY in stock, graal and fields, 5 rounds
-control     (not by default) control flow and loops left by graal and fields: blocks, edges, ifs, exception edges, and the loads
+loads       loads left by Graal in LoadStoreElimination and in AWFY at the default level: graal, graal-ipo, graal-ipo-bound
+time        AWFY at -O3: graal and graal-ipo built 4 times, timed together with an A/A pair; loads left per build
+cost        build time, our steps, peak RSS of AWFY in graal and graal-ipo, nothing counted, 5 rounds
+control     (not by default) control flow and loops left by graal and graal-ipo: blocks, edges, ifs, exception edges, and the loads
             that left a loop, in LoadStoreElimination and AWFY at -O3, built with source positions
 lie         (not by default) the control that a false claim must fail, at -O3 and at the default level: countInto claimed to write
             nothing, in LoadStoreElimination, with the loads left by place
-javac       (long) javac: graal and fields, 3 rounds, build cost, loads left, and the time javac takes to compile with each image
-frameworks  (long) PetClinic and eleven Barista applications: graal and fields, 3 rounds (cost, loads left), and PetClinic under load
+javac       (long) javac: graal and graal-ipo, 3 rounds, build cost, loads left, and the time javac takes to compile with each image
+frameworks  (long) PetClinic and eleven Barista applications: graal and graal-ipo, 3 rounds (cost, loads left), and PetClinic under load
             with the images of all rounds; needs ~/eval/petclinic and ~/eval/barista (the bundles)
-renaissance (long) the 15 Renaissance benchmarks: graal and fields, 3 builds of each (build time, size, loads left), and the run time
+renaissance (long) the 15 Renaissance benchmarks: graal and graal-ipo, 3 builds of each (build time, size, loads left), and the run time
             of every image, 5, 3 or 2 processes of each by how long the benchmark takes; about 10 hours (builds 2, runs 8); needs
             ~/eval/renaissance (the bundles, made on pontos04 by frameworks/renaissance-bundles.sh)
-bound       (long) the upper bound: graal, fields and none of AWFY, PetClinic and the 15 Renaissance benchmarks, one build each, and
+bound       (long) the upper bound: graal, graal-ipo and graal-ipo-bound of AWFY, PetClinic, the 15 Renaissance benchmarks and the
+            Barista applications, one counted build each, and
             the loads each leaves (evaluation/upper-bound.sh)
 EOF
 }
@@ -73,10 +74,10 @@ py() { "$PYTHON" "$@"; }
 counts() { py "$SCRIPTS/evaluation/counts.py" "$@"; }
 
 stage_loads() {
-    ONLY="graal fields none" TAG=repro "$HERE/run.sh" LoadStoreElimination
-    ONLY="graal fields none" TAG=repro-o2 "$HERE/run.sh" Awfy  # none is never sound: its output may differ, its counts are what counts
-    echo "== loadstoreelimination"; counts "$HERE/out/loadstoreelimination-repro"/{graal,fields,none}/counts.txt
-    echo "== awfy, default level"; counts "$HERE/out/awfy-repro-o2"/{graal,fields,none}/counts.txt
+    ONLY="graal graal-ipo graal-ipo-bound" TAG=repro "$HERE/run.sh" LoadStoreElimination
+    ONLY="graal graal-ipo graal-ipo-bound" TAG=repro-o2 "$HERE/run.sh" Awfy  # the bound is never sound: its output may differ, its counts are what counts
+    echo "== loadstoreelimination"; counts "$HERE/out/loadstoreelimination-repro"/{graal,graal-ipo,graal-ipo-bound}/counts.txt
+    echo "== awfy, default level"; counts "$HERE/out/awfy-repro-o2"/{graal,graal-ipo,graal-ipo-bound}/counts.txt
 }
 
 stage_time() {
@@ -84,7 +85,7 @@ stage_time() {
 }
 
 stage_cost() {
-    REPEATS=${COST_REPEATS:-5} CONFIGS="stock graal fields" "$SCRIPTS/evaluation/cost.sh" Awfy  # COST_REPEATS=1 to test the stage
+    REPEATS=${COST_REPEATS:-5} CONFIGS="graal graal-ipo" "$SCRIPTS/evaluation/cost.sh" Awfy  # COST_REPEATS=1 to test the stage
 }
 
 stage_control() {
@@ -92,10 +93,10 @@ stage_control() {
     for p in LoadStoreElimination Awfy; do
         extra=$positions
         [[ $p != Awfy ]] || extra="-O3 -H:+AOTTrivialInline $positions"
-        EXTRA=$extra ONLY="graal fields" TAG=$tag "$HERE/run.sh" "$p"
+        EXTRA=$extra ONLY="graal graal-ipo" TAG=$tag "$HERE/run.sh" "$p"
     done
     for p in loadstoreelimination awfy; do
-        echo "== $p"; py "$SCRIPTS/evaluation/control_flow.py" "$HERE/out/$p-$tag"/{graal,fields}
+        echo "== $p"; py "$SCRIPTS/evaluation/control_flow.py" "$HERE/out/$p-$tag"/{graal,graal-ipo}
     done
 }
 
@@ -105,34 +106,34 @@ stage_lie() {
         opt=""; tag=claim-default
         [[ $level == O3 ]] && { opt="-O3"; tag=claim-o3; }
         echo "== LoadStoreElimination at $level, honest and with the false claim"
-        EXTRA="$opt -H:+TrackNodeSourcePosition" ONLY="graal fields" TAG=$tag "$HERE/run.sh" LoadStoreElimination
-        LIE="$LIE_CLAIM" EXTRA="$opt -H:+TrackNodeSourcePosition" ONLY="graal fields" TAG=$tag "$HERE/run.sh" LoadStoreElimination || true  # the lie must give a wrong result
+        EXTRA="$opt -H:+TrackNodeSourcePosition" ONLY="graal graal-ipo" TAG=$tag "$HERE/run.sh" LoadStoreElimination
+        LIE="$LIE_CLAIM" EXTRA="$opt -H:+TrackNodeSourcePosition" ONLY="graal graal-ipo" TAG=$tag "$HERE/run.sh" LoadStoreElimination || true  # the lie must give a wrong result
         for k in "" "-lie"; do
             echo "-- $([[ -z $k ]] && echo honest || echo "the false claim")"
-            py "$SCRIPTS/evaluation/shape_metrics.py" "$HERE/out/loadstoreelimination$k-$tag"/{graal,fields} --methods 0 --exclude NONE
+            py "$SCRIPTS/evaluation/shape_metrics.py" "$HERE/out/loadstoreelimination$k-$tag"/{graal,graal-ipo} --methods 0 --exclude NONE
         done
     done
 }
 
 stage_javac() {
     local o="$HERE/out"
-    REPEATS=3 CONFIGS="graal fields" "$SCRIPTS/evaluation/cost-javac.sh"
+    REPEATS=3 CONFIGS="graal graal-ipo" "$SCRIPTS/evaluation/cost-javac.sh"
     py "$SCRIPTS/evaluation/cost_programs.py" "$o"
     echo "== loads left in javac's methods"
-    counts "$o/javac-cost-graal-r1/graal/counts.txt" "$o/javac-cost-fields-r1/fields/counts.txt"
+    counts "$o/javac-cost-graal-r1/graal/counts.txt" "$o/javac-cost-graal-ipo-r1/graal-ipo/counts.txt"
     rm -rf "$o/javac-aa-copy" && mkdir -p "$o/javac-aa-copy/graal" && cp "$o/javac-cost-graal-r1/graal/javac" "$o/javac-aa-copy/graal/javac"
     wait_quiet
     echo "== time javac takes to compile AWFY's sources (the A/A copy is the first image again; three builds of each configuration)"
     taskset -c 4-7 "$PYTHON" "$SCRIPTS/evaluation/time_javac.py" "$o"/javac-cost-graal-r{1,2,3} "$o/javac-aa-copy" \
-        "$o"/javac-cost-fields-r{1,2,3} --runs 10
+        "$o"/javac-cost-graal-ipo-r{1,2,3} --runs 10
 }
 
 stage_frameworks() {
     local app r o="$HERE/out"
     for r in 1 2 3; do
-        TAG=r$r "$SCRIPTS/frameworks/petclinic.sh" graal fields
+        TAG=r$r "$SCRIPTS/frameworks/petclinic.sh" graal graal-ipo
         for app in "${BARISTA_APPS[@]}"; do
-            TAG=r$r "$SCRIPTS/frameworks/barista.sh" "$app" graal fields
+            TAG=r$r "$SCRIPTS/frameworks/barista.sh" "$app" graal graal-ipo
         done
     done
     py "$SCRIPTS/evaluation/cost_programs.py" "$o"
@@ -140,7 +141,7 @@ stage_frameworks() {
     echo "== PetClinic under load: three builds of each configuration, the first graal image twice (A/A)"
     py "$SCRIPTS/frameworks/petclinic_load.py" --image graal-1="$o/petclinic-r1/graal/image" --image graal-1-again="$o/petclinic-r1/graal/image" \
         --image graal-2="$o/petclinic-r2/graal/image" --image graal-3="$o/petclinic-r3/graal/image" \
-        --image fields-1="$o/petclinic-r1/fields/image" --image fields-2="$o/petclinic-r2/fields/image" --image fields-3="$o/petclinic-r3/fields/image" \
+        --image graal-ipo-1="$o/petclinic-r1/graal-ipo/image" --image graal-ipo-2="$o/petclinic-r2/graal-ipo/image" --image graal-ipo-3="$o/petclinic-r3/graal-ipo/image" \
         --runs 5 --seconds 30 --warmup 15 --clients 16
 }
 
@@ -173,7 +174,7 @@ stage_renaissance() {
     run_group 5 "${short[@]}"
     run_group 3 "${medium[@]}"
     run_group 2 "${slow[@]}"
-    echo "== run time of graal and fields (the rounds are the builds; fields differs outside the noise when the ranges of the rounds do not overlap)"
+    echo "== run time of graal and graal-ipo (the rounds are the builds; graal-ipo differs outside the noise when the ranges of the rounds do not overlap)"
     py "$SCRIPTS/evaluation/renaissance_report.py" "$runs"/*
 }
 

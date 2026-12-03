@@ -5,10 +5,10 @@
 # for reflection (petclinic/reachability-metadata.json, found by petclinic/add-missing-registrations.py: build, run, read what the
 # image says it lacks). Every configuration gets both, so the images differ only in what the analysis does.
 #
-#   side-effect-analysis/frameworks/petclinic.sh graal fields
-#   TAG=r1 side-effect-analysis/frameworks/petclinic.sh stock graal fields     # one round of several: out/petclinic-r1/
+#   side-effect-analysis/frameworks/petclinic.sh graal graal-ipo
+#   COUNTS=0 TAG=r1 side-effect-analysis/frameworks/petclinic.sh graal graal-ipo   # one timing round of several: out/petclinic-r1/
 #
-# The configurations are in bundle.sh.
+# The images are env.sh's.
 #
 # The assets are in $PETCLINIC (default ~/eval/petclinic: app/*.nib, workloads/, wrk/, copied from ~/.mx/cache on the laptop).
 # petclinic_load.py then starts the images and measures them under load.
@@ -20,7 +20,7 @@ PETCLINIC=${PETCLINIC:-$HOME/eval/petclinic}
 NIB=$(ls "$PETCLINIC"/app/*.nib)
 OUT="$HERE/out/petclinic${TAG:+-$TAG}"  # TAG: one round of several, out/petclinic-<TAG>/
 mkdir -p "$OUT"
-[[ $# -gt 0 ]] || { echo "usage: petclinic.sh <stock|graal|fields|none>…" >&2; exit 2; }
+[[ $# -gt 0 ]] || { echo "usage: petclinic.sh <graal|graal-ipo|graal-ipo-bound>…" >&2; exit 2; }
 
 # One after the other: builds side by side slow each other down (five at once took 4 to 53 minutes), so their times mean nothing
 for config in "$@"; do

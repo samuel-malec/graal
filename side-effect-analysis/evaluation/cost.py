@@ -19,7 +19,13 @@ TOTAL = re.compile(r"Finished generating '.*' in (?:(\d+)m )?([\d.]+)s\.")
 RSS = re.compile(r"Peak RSS: ([\d.]+)GiB")
 # (label, the tag in the build's name, the mode it was run in (the directory of its output), the analysis' suffix,
 # the label of the configuration it adds to). The baseline of a configuration has the same analysis and flags.
+# The images of env.sh; builds before 3 Dec 2026 are read under their old names (stock, graal, fields, none) with --old-names.
 CONFIGS = (
+    ("graal", "graal", "graal", "", None),
+    ("graal-ipo", "graal-ipo", "graal-ipo", "", "graal"),
+    ("graal-ipo-bound", "graal-ipo-bound", "graal-ipo-bound", "", "graal"),
+)
+OLD_CONFIGS = (
     ("stock", "stock", "stock", "", None),
     ("graal", "graal", "graal", "", "stock"),
     ("fields", "fields", "fields", "", "graal"),
@@ -58,10 +64,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("out", type=Path, help="side-effect-analysis/out")
     parser.add_argument("program", help="the program's name as run.sh lowercases it: awfy, javac")
+    parser.add_argument("--old-names", action="store_true", help="builds made before 3 Dec 2026: stock, graal, fields, none")
     args = parser.parse_args()
 
     rows = {}
-    for label, tag, mode, analysis, base in CONFIGS:
+    for label, tag, mode, analysis, base in (OLD_CONFIGS if args.old_names else CONFIGS):
         runs = sorted(args.out.glob(f"{args.program}{analysis}-cost-{tag}-r*"))
         builds = [build(run / f"{mode}.log") for run in runs]
         ours = [steps(run / mode / "timings.txt") for run in runs]

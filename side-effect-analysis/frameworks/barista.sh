@@ -4,8 +4,8 @@
 # (benchmarks/<app>/target/<app>-<version>.nib, made on the laptop with `./build <app>`, which only writes the bundle: `--bundle-create=…,dry-run`);
 # this applies it with the builder of the graal tree.
 #
-#   side-effect-analysis/frameworks/barista.sh vanilla-hello-world graal fields
-#   TAG=r1 side-effect-analysis/frameworks/barista.sh spring-petclinic stock graal fields
+#   side-effect-analysis/frameworks/barista.sh vanilla-hello-world graal graal-ipo
+#   COUNTS=0 TAG=r1 side-effect-analysis/frameworks/barista.sh spring-petclinic graal graal-ipo
 #
 # TAG puts the output in out/barista/<app>-<TAG>/, EXTRA gives native-image more options (as in run.sh).
 # The configurations are in bundle.sh. The assets are in $BARISTA (default ~/eval/barista): <app>/<app>.nib and <app>/workloads/
@@ -15,7 +15,7 @@ source "$HERE/provenance.sh"
 source "$SCRIPTS/frameworks/bundle.sh"
 set +e
 BARISTA=${BARISTA:-$HOME/eval/barista}
-[[ $# -gt 1 ]] || { echo "usage: barista.sh <app> <stock|graal|fields|none>…" >&2; exit 2; }
+[[ $# -gt 1 ]] || { echo "usage: barista.sh <app> <graal|graal-ipo|graal-ipo-bound>…" >&2; exit 2; }
 APP=$1
 shift
 NIB="$BARISTA/$APP/$APP.nib"

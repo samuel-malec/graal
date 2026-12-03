@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The most loads that more precise kill sets could remove: one build each of `graal`, `fields` and `none` (every call kills only the
-# VM's state: an upper bound, never sound; its images are never run, only their counts.txt is read) of AWFY (-O3, trivial inlining),
-# PetClinic and the Renaissance benchmarks (-O3), then upper_bound.py's table of the loads each leaves in the program's methods.
+# The loads, counted, and the most that more precise kill sets could remove: one counted build each of `graal`, `graal-ipo` and
+# `graal-ipo-bound` (every call kills only the VM's state: an upper bound, never sound; its images are never run, only their
+# counts.txt is read) of AWFY (-O3, trivial inlining), PetClinic, the Renaissance benchmarks (-O3) and the Barista applications,
+# then upper_bound.py's table of the loads each leaves in the program's methods.
 #
 #   evaluation/upper-bound.sh                                   # all of them
 #   PROGRAMS="awfy petclinic" BENCHMARKS="scrabble" evaluation/upper-bound.sh
@@ -15,6 +16,8 @@ source "$SCRIPTS/frameworks/bundle.sh"
 RESULTS=${RESULTS:-$HOME/eval/upper-bound}
 mkdir -p "$RESULTS"
 cd "$HERE" || exit 1
+export COUNTS=1
+IMAGES_COUNTED=(graal graal-ipo graal-ipo-bound)
 
 stamp() { echo "== $(date -Is) $*"; }
 wait_quiet() {
@@ -31,34 +34,47 @@ UB=$HERE/out/upper-bound
 PETCLINIC=${PETCLINIC:-$HOME/eval/petclinic}
 RENAISSANCE=${RENAISSANCE:-$HOME/eval/renaissance}
 PETCLINIC_OPTIONS=(--enable-monitoring=jmxserver -H:ConfigurationFileDirectories="$SCRIPTS/frameworks/petclinic")
-PROGRAMS=${PROGRAMS:-awfy petclinic renaissance}
+BARISTA=${BARISTA:-$HOME/eval/barista}
+PROGRAMS=${PROGRAMS:-awfy petclinic renaissance barista}
 BENCHMARKS=${BENCHMARKS:-rx-scrabble scala-kmeans scrabble scala-doku dotty finagle-http future-genetic mnemonics par-mnemonics philosophers reactors scala-stm-bench7 akka-uct finagle-chirper fj-kmeans}
+APPS=${APPS:-vanilla-hello-world vertx-hello-world micronaut-hello-world micronaut-shopcart micronaut-similarity helidon-hello-world dropwizard-hello-world play-scala-hello-world ktor-hello-world spring-hello-world spring-petclinic}
 specs=()
 
 if [[ " $PROGRAMS " == *" awfy "* ]]; then
     stamp "AWFY"
-    ONLY="graal fields none" TAG=ub EXTRA="-O3 -H:+AOTTrivialInline" ./run.sh Awfy > "$RESULTS/awfy.log" 2>&1
+    ONLY="${IMAGES_COUNTED[*]}" TAG=ub EXTRA="-O3 -H:+AOTTrivialInline" ./run.sh Awfy > "$RESULTS/awfy.log" 2>&1
     grep -E "built in|FAILED|rror" "$RESULTS/awfy.log"
-    specs+=("awfy=out/awfy-ub/graal/counts.txt,out/awfy-ub/fields/counts.txt,out/awfy-ub/none/counts.txt")
+    specs+=("awfy=out/awfy-ub/graal/counts.txt,out/awfy-ub/graal-ipo/counts.txt,out/awfy-ub/graal-ipo-bound/counts.txt")
 fi
 if [[ " $PROGRAMS " == *" petclinic "* ]]; then
     stamp "PetClinic"
-    for config in graal fields none; do
+    for config in "${IMAGES_COUNTED[@]}"; do
         wait_quiet > /dev/null
         echo -n "petclinic "
         build_bundle "$config" "$(ls "$PETCLINIC"/app/*.nib)" "$UB/petclinic/$config" "${PETCLINIC_OPTIONS[@]}"
     done
-    specs+=("petclinic=$UB/petclinic/graal/graal/counts.txt,$UB/petclinic/fields/fields/counts.txt,$UB/petclinic/none/none/counts.txt")
+    specs+=("petclinic=$UB/petclinic/graal/graal/counts.txt,$UB/petclinic/graal-ipo/graal-ipo/counts.txt,$UB/petclinic/graal-ipo-bound/graal-ipo-bound/counts.txt")
 fi
 if [[ " $PROGRAMS " == *" renaissance "* ]]; then
     for b in $BENCHMARKS; do
         stamp "$b"
-        for config in graal fields none; do
+        for config in "${IMAGES_COUNTED[@]}"; do
             wait_quiet > /dev/null
             echo -n "$b "
             build_bundle "$config" "$RENAISSANCE/$b/$b.nib" "$UB/$b/$config" -O3
         done
-        specs+=("$b=$UB/$b/graal/graal/counts.txt,$UB/$b/fields/fields/counts.txt,$UB/$b/none/none/counts.txt")
+        specs+=("$b=$UB/$b/graal/graal/counts.txt,$UB/$b/graal-ipo/graal-ipo/counts.txt,$UB/$b/graal-ipo-bound/graal-ipo-bound/counts.txt")
+    done
+fi
+if [[ " $PROGRAMS " == *" barista "* ]]; then
+    for app in $APPS; do
+        stamp "$app"
+        for config in "${IMAGES_COUNTED[@]}"; do
+            wait_quiet > /dev/null
+            echo -n "$app "
+            build_bundle "$config" "$BARISTA/$app/$app.nib" "$UB/$app/$config"
+        done
+        specs+=("$app=$UB/$app/graal/graal/counts.txt,$UB/$app/graal-ipo/graal-ipo/counts.txt,$UB/$app/graal-ipo-bound/graal-ipo-bound/counts.txt")
     done
 fi
 

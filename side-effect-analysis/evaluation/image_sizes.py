@@ -1,4 +1,4 @@
-"""The size of the images of graal and fields: what Native Image prints at the end of every build, per program over the rounds.
+"""The size of the images of graal and graal-ipo: what Native Image prints at the end of every build, per program over the rounds.
 
 Usage:
     python3 side-effect-analysis/evaluation/image_sizes.py side-effect-analysis/out
@@ -8,8 +8,8 @@ The builds are the ones of reproduce.sh: out/awfy-cost-<config>-r<k>/ (cost.sh),
 out/petclinic-r<k>/<config>/, out/barista/<app>-r<k>/<config>/ (petclinic.sh and barista.sh with TAG=r<k>),
 out/renaissance/<benchmark>-r<k>/<config>/ (renaissance.sh), and
 out/awfy-<setting>-t<k>/ (the inliner stage, one directory holding both images; the builds with source positions, awfy-<setting>
-without a round, are left out: their images carry the positions). Builds from before `kills` was renamed `fields` are read as
-fields where a program has no build under the new name.
+without a round, are left out: their images carry the positions). Builds under the older names of graal-ipo (`fields` until 3 Dec 2026, `kills` before) are
+read as graal-ipo where a program has no build under the new name.
 
 The sizes are the lines of the build's log (code area with its compilation units, image heap with its objects, other data, the
 total image and file size; two decimals of MiB, and the file size moves in steps of 64 KiB, the alignment of the image's
@@ -34,8 +34,8 @@ HEAP = re.compile(rf"^\s*{AMOUNT} \(\s*[\d.]+%\) for image heap:\s+([\d,]+) obje
 OTHER = re.compile(rf"^\s*{AMOUNT} \(\s*[\d.]+%\) for other data")
 TOTAL = re.compile(rf"^\s*{AMOUNT} in total image size, {AMOUNT} in total file size")
 COMMIT = re.compile(r"^\s+commit: ([0-9a-f]{7,40})", re.M)
-CONFIGS = ("graal", "fields")
-OLD_NAMES = {"kills": "fields"}
+CONFIGS = ("graal", "graal-ipo")
+OLD_NAMES = {"fields": "graal-ipo", "kills": "graal-ipo"}  # older name -> image, the newer older name first
 
 
 @dataclass(frozen=True)
@@ -140,21 +140,22 @@ def discover(out: Path, listed: dict[Path, int]) -> list[Build]:
         add("Renaissance", d.parent.name.rsplit("-r", 1)[0], d.name, d / "build.log", d, d / "provenance.txt")
     for d in sorted(out.glob("awfy-*-t[0-9]*")):
         setting = re.sub(r"-t\d+$", "", d.name.removeprefix("awfy-"))
-        for config in CONFIGS:
+        for config in (*CONFIGS, *OLD_NAMES):
             add("AWFY under the inliner's settings (timing builds)", f"awfy {setting}", config, d / f"{config}.log", d / config, d / "provenance.txt")
     return builds
 
 
 def by_program(builds: list[Build]) -> dict[str, dict[str, dict[str, list[Build]]]]:
-    """Group -> program -> configuration -> builds. `kills` counts as fields where the program has no build called fields."""
+    """Group -> program -> configuration -> builds. An older name counts as its image where the program has no build under the new name."""
     grouped: dict[str, dict[str, dict[str, list[Build]]]] = {}
     for b in builds:
         grouped.setdefault(b.group, {}).setdefault(b.program, {c: [] for c in (*CONFIGS, *OLD_NAMES)})[b.config].append(b)
     for programs in grouped.values():
         for configs in programs.values():
-            old = configs.pop("kills")
-            if not configs["fields"]:
-                configs["fields"] = old
+            for old, image in OLD_NAMES.items():
+                found = configs.pop(old)
+                if not configs[image]:
+                    configs[image] = found
     return grouped
 
 
@@ -190,29 +191,29 @@ def report(grouped: dict[str, dict[str, dict[str, list[Build]]]], only: re.Patte
             ok = {c: [b.sizes for b in bs if b.sizes] for c, bs in configs.items()}
             unreadable += [f"{b.directory} ({b.config})" for bs in configs.values() for b in bs if not b.sizes]
             sources |= {(b.day, b.tool, b.fork) for bs in configs.values() for b in bs if b.sizes}
-            if not ok["graal"] or not ok["fields"]:
-                rows.append((program, f"{len(ok['graal'])}/{len(ok['fields'])}", "-", "-", "no pair of builds", ""))
+            if not ok["graal"] or not ok["graal-ipo"]:
+                rows.append((program, f"{len(ok['graal'])}/{len(ok['graal-ipo'])}", "-", "-", "no pair of builds", ""))
                 continue
-            g, f = [s.file for s in ok["graal"]], [s.file for s in ok["fields"]]
+            g, f = [s.file for s in ok["graal"]], [s.file for s in ok["graal-ipo"]]
             rows.append((program, f"{len(g)}/{len(f)}", mib(g), mib(f), delta(g, f), apart(g, f)))
             on_disk = {c: [b.executable for b in configs[c] if b.sizes and b.executable is not None] for c in CONFIGS}
-            if on_disk["graal"] and on_disk["fields"]:
-                eg, ef = on_disk["graal"], on_disk["fields"]
+            if on_disk["graal"] and on_disk["graal-ipo"]:
+                eg, ef = on_disk["graal"], on_disk["graal-ipo"]
                 disk.append((program, f"{len(eg)}/{len(ef)}", f"{statistics.median(eg):,.0f}", f"{statistics.median(ef):,.0f}",
                              f"{statistics.median(ef) - statistics.median(eg):+,.0f} B ({100 * (statistics.median(ef) - statistics.median(eg)) / statistics.median(eg):+.2f}%)",
                              f"{min(eg):,}–{max(eg):,}" if len(set(eg)) > 1 else "all equal", f"{min(ef):,}–{max(ef):,}" if len(set(ef)) > 1 else "all equal", apart(eg, ef)))
-            parts.append((program, delta([s.code for s in ok["graal"]], [s.code for s in ok["fields"]]),
-                          counts([s.units for s in ok["graal"]], [s.units for s in ok["fields"]]),
-                          delta([s.heap for s in ok["graal"]], [s.heap for s in ok["fields"]]),
-                          counts([s.objects for s in ok["graal"]], [s.objects for s in ok["fields"]]),
-                          delta([s.other for s in ok["graal"]], [s.other for s in ok["fields"]])))
+            parts.append((program, delta([s.code for s in ok["graal"]], [s.code for s in ok["graal-ipo"]]),
+                          counts([s.units for s in ok["graal"]], [s.units for s in ok["graal-ipo"]]),
+                          delta([s.heap for s in ok["graal"]], [s.heap for s in ok["graal-ipo"]]),
+                          counts([s.objects for s in ok["graal"]], [s.objects for s in ok["graal-ipo"]]),
+                          delta([s.other for s in ok["graal"]], [s.other for s in ok["graal-ipo"]])))
         print(f"== {group}")
         print("made from (day, tool, fork): " + "; ".join(" ".join(s) for s in sorted(sources)))
         print("\nthe file (MiB, median and range over the rounds)")
-        table(("program", "rounds g/f", "graal", "fields", "fields − graal", "ranges"), rows)
+        table(("program", "rounds g/i", "graal", "graal-ipo", "graal-ipo − graal", "ranges"), rows)
         if disk:
             print("\nthe executable (bytes from stat, median over the rounds)")
-            table(("program", "rounds g/f", "graal", "fields", "fields − graal", "graal rounds", "fields rounds", "ranges"), disk)
+            table(("program", "rounds g/i", "graal", "graal-ipo", "graal-ipo − graal", "graal rounds", "graal-ipo rounds", "ranges"), disk)
         print("\nits parts (median over the rounds)")
         table(("program", "code area", "compilation units", "image heap", "objects", "other data"), parts)
         if unreadable:

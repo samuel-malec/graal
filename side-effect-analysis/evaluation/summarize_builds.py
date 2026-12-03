@@ -3,38 +3,26 @@ at the end of each build: "Finished generating 'x' in 1m 23.4s.", "Peak RSS: 5.2
 
 Usage:
     python3 side-effect-analysis/evaluation/summarize_builds.py side-effect-analysis/out
+    python3 side-effect-analysis/evaluation/summarize_builds.py side-effect-analysis/out --images stock,graal,fields   # builds before 3 Dec 2026
 
-Arms: stock (the same builder, the feature off), graal (the feature on, nothing narrowed), fields (calls narrowed). An arm differs from another when
+Arms (--images, default graal,graal-ipo): the images of env.sh, every one against each one before it. An arm differs from another when
 the ranges of its builds do not overlap. Programs: AWFY at -O3, PetClinic and javac (tags arms), then the Renaissance benchmarks and the Barista
 applications (out/arms/<suite>/<program>-r<k>/<arm>/build.log), with a line per suite over its programs. A build whose log lacks one of the
 three lines is listed as failed. Nothing is built or run here.
 """
 
+import argparse
 import re
 import statistics
-import sys
 from pathlib import Path
 
-PROGRAMS = {
-    "AWFY at -O3": {
-        "graal": "awfy-arms-{k}/graal.log",
-        "fields": "awfy-arms-{k}/fields.log",
-        "stock": "awfy-arms-{k}/stock.log",
-    },
-    "PetClinic": {
-        "graal": "petclinic-arms-r{k}/graal/build.log",
-        "fields": "petclinic-arms-r{k}/fields/build.log",
-        "stock": "petclinic-arms-r{k}/stock/build.log",
-    },
-    "javac": {
-        "graal": "javac-cost-graal-r{k}/graal.log",
-        "fields": "javac-cost-fields-r{k}/fields.log",
-        "stock": "javac-cost-stock-r{k}/stock.log",
-    },
+PROGRAMS = {  # where each program's build log of an image is, by round
+    "AWFY at -O3": "awfy-arms-{k}/{arm}.log",
+    "PetClinic": "petclinic-arms-r{k}/{arm}/build.log",
+    "javac": "javac-cost-{arm}-r{k}/{arm}.log",
 }
 SUITES = ("renaissance", "barista")
-ARMS = ("stock", "graal", "fields")
-PAIRS = (("graal", "fields"), ("stock", "graal"), ("stock", "fields"))  # b against a
+ARMS: tuple[str, ...] = ("graal", "graal-ipo")  # --images; the first is the baseline
 METRICS = (("build", "s"), ("RSS", "rss"), ("size", "mib"))
 UNIT = {"KiB": 1 / 1024, "MiB": 1.0, "GiB": 1024.0, "KB": 1 / 1024, "MB": 1.0, "GB": 1024.0}
 
@@ -72,14 +60,19 @@ def versus(a: list[float], b: list[float]) -> str:
     return f"{c:+.1f}%{' (apart)' if apart else ' (ranges overlap)'}"
 
 
+def pairs() -> list[tuple[str, str]]:
+    """Each arm against every one before it (b against a)."""
+    return [(a, b) for i, a in enumerate(ARMS) for b in ARMS[i + 1:]]
+
+
 def collect(out: Path) -> dict[str, dict[str, dict[str, list[dict[str, float]]]]]:
     """Suite -> program -> arm -> the builds that finished, by round; failed ones are counted under 'failed'."""
     found: dict[str, dict[str, dict[str, list]]] = {"three": {}}
-    for program, arms in PROGRAMS.items():
+    for program, pattern in PROGRAMS.items():
         found["three"][program] = {arm: [] for arm in ARMS} | {"failed": []}
-        for arm, pattern in arms.items():
+        for arm in ARMS:
             for k in range(1, 10):
-                path = out / pattern.format(k=k)
+                path = out / pattern.format(k=k, arm=arm)
                 if path.exists():
                     values = read(path)
                     (found["three"][program][arm] if values else found["three"][program]["failed"]).append(values or f"{arm} r{k}")
@@ -97,17 +90,18 @@ def collect(out: Path) -> dict[str, dict[str, dict[str, list[dict[str, float]]]]
 
 def table(name: str, arms: dict[str, list]) -> None:
     print(f"== {name}")
+    w = max(len(a) for a in ARMS)
     for arm in ARMS:
         if arms[arm]:
-            print(f"  {arm:7} builds: " + ", ".join(f"{b['s']:.1f} s / {b['rss']:.2f} GiB / {b['mib']:.2f} MiB" for b in arms[arm]))
+            print(f"  {arm:{w}} builds: " + ", ".join(f"{b['s']:.1f} s / {b['rss']:.2f} GiB / {b['mib']:.2f} MiB" for b in arms[arm]))
     if arms["failed"]:
         print(f"  FAILED: {', '.join(arms['failed'])}")
-    print(f"  {'':7} {'builds':>6}  {'total build, s':>22}  {'peak RSS, GiB':>20}  {'executable, MiB':>22}")
+    print(f"  {'':{w}} {'builds':>6}  {'total build, s':>22}  {'peak RSS, GiB':>20}  {'executable, MiB':>22}")
     for arm in ARMS:
         if arms[arm]:
             builds = arms[arm]
-            print(f"  {arm:7} {len(builds):>6}  {span([b['s'] for b in builds]):>22}  {span([b['rss'] for b in builds], 2):>20}  {span([b['mib'] for b in builds], 2):>22}")
-    for a, b in PAIRS:
+            print(f"  {arm:{w}} {len(builds):>6}  {span([b['s'] for b in builds]):>22}  {span([b['rss'] for b in builds], 2):>20}  {span([b['mib'] for b in builds], 2):>22}")
+    for a, b in pairs():
         if arms[a] and arms[b]:
             print(f"  {b} against {a}: " + "; ".join(f"{label} {versus([x[key] for x in arms[a]], [x[key] for x in arms[b]])}" for label, key in METRICS))
     print()
@@ -116,7 +110,7 @@ def table(name: str, arms: dict[str, list]) -> None:
 def suite_line(name: str, programs: dict[str, dict[str, list]]) -> None:
     """Over the programs of a suite: the median and mean of each program's change in the medians, and how many are apart."""
     print(f"== {name}: {len(programs)} programs")
-    for a, b in PAIRS:
+    for a, b in pairs():
         rows = {label: [change([x[key] for x in p[a]], [x[key] for x in p[b]]) for p in programs.values() if p[a] and p[b]] for label, key in METRICS}
         count = len(rows["build"])
         if not count:
@@ -130,8 +124,13 @@ def suite_line(name: str, programs: dict[str, dict[str, list]]) -> None:
 
 
 def main() -> int:
-    out = Path(sys.argv[1])
-    found = collect(out)
+    global ARMS
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("out", type=Path, help="side-effect-analysis/out")
+    parser.add_argument("--images", default=",".join(ARMS), help="the arms, comma-separated, the baseline first (default graal,graal-ipo)")
+    args = parser.parse_args()
+    ARMS = tuple(args.images.split(","))
+    found = collect(args.out)
     for program, arms in found["three"].items():
         if any(arms[arm] for arm in ARMS) or arms["failed"]:
             table(program, arms)

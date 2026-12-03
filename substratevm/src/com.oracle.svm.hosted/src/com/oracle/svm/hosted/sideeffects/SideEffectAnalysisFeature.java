@@ -70,8 +70,8 @@ import jdk.graal.compiler.phases.util.Providers;
  * Graal's existing phases then do the optimizing.</li>
  * <li>Optionally, overwritten stores are removed ({@link EliminateOverwrittenStoresPhase}).</li>
  * <li>At the end of the low tier, {@link CompiledCodeCounts} counts the loads, stores and calls
- * left in the program's methods; {@code timings.txt} records what each step cost
- * ({@link StepTimes}).</li>
+ * left in the program's methods, unless {@code -H:-SideEffectAnalysisCountLoads} (for builds whose
+ * time is measured); {@code timings.txt} records what each step cost ({@link StepTimes}).</li>
  * </ol>
  * Every acquire and release (a lock, a volatile access, a fence, an atomic update) may order this
  * thread with another, so a method that has one, or calls one that has, writes {@code any}.
@@ -132,7 +132,13 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<String> SideEffectAnalysisClaimWritesNothing = new HostedOptionKey<>("");
 
-        @Option(help = "Name of this configuration in the counts. Empty: derived from the other options (graal, fields or graal-dse).", //
+        @Option(help = "Measurement only: count what Graal leaves in the program's methods (loads, stores, calls, control flow) and write counts.txt, control.txt, " +
+                        "shape.txt, sites.txt, inlined.txt and short-names.txt. Off for builds whose time is measured: counting costs compile time.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<Boolean> SideEffectAnalysisCountLoads = new HostedOptionKey<>(true);
+
+        @Option(help = "Name of this configuration in the counts. Empty: derived from the other options (graal without narrowed calls, graal-ipo, " +
+                        "graal-ipo-bound with KillSets=none, graal-ipo-dse with overwritten stores removed).", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<String> SideEffectAnalysisLabel = new HostedOptionKey<>("");
 
@@ -157,11 +163,12 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     private final List<String> only = prefixes(Options.SideEffectAnalysisOnlyMethods.getValue());
     private final List<String> skip = prefixes(Options.SideEffectAnalysisSkipMethods.getValue());
     private final String label = !Options.SideEffectAnalysisLabel.getValue().isEmpty() ? Options.SideEffectAnalysisLabel.getValue()
-                    : !narrow ? "graal" : overwrittenStores ? "graal-dse" : "fields";
+                    : !narrow ? "graal" : killSetsBy.equals("none") ? "graal-ipo-bound" : overwrittenStores ? "graal-ipo-dse" : "graal-ipo";
 
     private final StepTimes times = new StepTimes();
     private final KillSets killSets = new KillSets(program, Options.SideEffectAnalysisKillVMState.getValue(), Options.SideEffectAnalysisKillPlatformFields.getValue());
-    private final CompiledCodeCounts counts = new CompiledCodeCounts(program);
+    /** What Graal leaves in the program's methods; null when nothing is counted. */
+    private final CompiledCodeCounts counts = Options.SideEffectAnalysisCountLoads.getValue() ? new CompiledCodeCounts(program) : null;
     /** Methods that share a name in kills.txt, for timings.txt; -1 if kills.txt was not written. */
     private int sharedNames = -1;
     private int methodsSharingNames;
@@ -258,7 +265,9 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                     phases.forEach(suites.getHighTier()::prependPhase);
                 }
             }
-            suites.getLowTier().appendPhase(counts.newPhase(times));
+            if (counts != null) {
+                suites.getLowTier().appendPhase(counts.newPhase(times));
+            }
         }
     }
 
@@ -276,9 +285,11 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     public void afterCompilation(AfterCompilationAccess access) {
         try {
             Files.createDirectories(out);
-            long start = System.nanoTime();
-            counts.write(out, label);
-            times.time("write counts (measurement only)", start);
+            if (counts != null) {
+                long start = System.nanoTime();
+                counts.write(out, label);
+                times.time("write counts (measurement only)", start);
+            }
             Files.writeString(out.resolve("timings.txt"), timings());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -296,7 +307,11 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         if (sharedNames > 0) {
             timings.append(String.format("# kills.txt: %d names shared by %d methods (hidden classes with the same code), each on one line%n", sharedNames, methodsSharingNames));
         }
-        counts.notes().forEach(note -> timings.append("# ").append(note).append('\n'));
+        if (counts != null) {
+            counts.notes().forEach(note -> timings.append("# ").append(note).append('\n'));
+        } else {
+            timings.append(String.format("# nothing counted (-H:-SideEffectAnalysisCountLoads)%n"));
+        }
         if (narrow && killSetsBy.equals("none")) {
             timings.append(String.format("# every call kills only the VM's state: an upper bound for counting loads, not sound, the image must not be run%n"));
         }

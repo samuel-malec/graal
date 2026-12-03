@@ -1,4 +1,4 @@
-"""How the cost of the side-effect analysis grows with the size of the program: per program, what `fields` adds to the build of `graal`
+"""How the cost of the side-effect analysis grows with the size of the program: per program, what `graal-ipo` adds to the build of `graal`
 (total seconds, per cent, the analysis stage, peak RSS) against the size of the image (compilation units, image heap objects).
 
 Usage:
@@ -6,7 +6,7 @@ Usage:
 
 Reads the logs of the builds image_sizes.py reads (AWFY's cost rounds, javac, PetClinic and the Barista applications; the builds of the inliner's
 settings are left out: they are AWFY again), the sizes and provenance with image_sizes.py and the total, stages and peak RSS with cost.py. The
-increment of a program is the median of its `fields` totals minus the median of its `graal` totals; it counts when the ranges over the rounds do
+increment of a program is the median of its `graal-ipo` totals minus the median of its `graal` totals; it counts when the ranges over the rounds do
 not overlap (the table says which). The fit is the line through the origin of the added seconds on the compilation units of the `graal` image, and
 the same line without the two largest programs, to say whether they sit on it. --figure draws the table (it needs matplotlib, which nothing else
 here uses). Nothing is built or run here.
@@ -49,27 +49,27 @@ def rows(out: Path):
             for c in sizes.CONFIGS:
                 found = [(b, cost.build(log_of(b))) for b in configs[c] if b.sizes]
                 ok[c] = [(b, t) for b, t in found if "total" in t]
-            if not ok["graal"] or not ok["fields"]:
+            if not ok["graal"] or not ok["graal-ipo"]:
                 continue
             sources |= {(b.day, b.tool, b.fork) for c in ok for b, _ in ok[c]}
             total = {c: [t["total"] for _, t in ok[c]] for c in ok}
             analysis = {c: [t["analysis"] for _, t in ok[c]] for c in ok}
             rss = {c: [t["rss GiB"] for _, t in ok[c]] for c in ok}
-            added = statistics.median(total["fields"]) - statistics.median(total["graal"])
-            apart = max(total["graal"]) < min(total["fields"]) or max(total["fields"]) < min(total["graal"])
+            added = statistics.median(total["graal-ipo"]) - statistics.median(total["graal"])
+            apart = max(total["graal"]) < min(total["graal-ipo"]) or max(total["graal-ipo"]) < min(total["graal"])
             result.append({
                 "program": program,
-                "rounds": f"{len(total['graal'])}/{len(total['fields'])}",
+                "rounds": f"{len(total['graal'])}/{len(total['graal-ipo'])}",
                 "units": statistics.median([b.sizes.units for b, _ in ok["graal"]]),
                 "objects": statistics.median([b.sizes.objects for b, _ in ok["graal"]]),
                 "file_mib": statistics.median([b.sizes.file for b, _ in ok["graal"]]) / sizes.UNIT["MiB"],
                 "graal_s": statistics.median(total["graal"]),
-                "fields_s": statistics.median(total["fields"]),
+                "ipo_s": statistics.median(total["graal-ipo"]),
                 "added_s": added,
                 "added_pct": 100 * added / statistics.median(total["graal"]),
-                "analysis_added_s": statistics.median(analysis["fields"]) - statistics.median(analysis["graal"]),
+                "analysis_added_s": statistics.median(analysis["graal-ipo"]) - statistics.median(analysis["graal"]),
                 "rss_graal": statistics.median(rss["graal"]),
-                "rss_added": statistics.median(rss["fields"]) - statistics.median(rss["graal"]),
+                "rss_added": statistics.median(rss["graal-ipo"]) - statistics.median(rss["graal"]),
                 "apart": apart,
             })
     return sorted(result, key=lambda r: r["units"]), sources
@@ -104,9 +104,9 @@ def main() -> int:
         print(f"error: {len(table)} programs with builds of both configurations below {args.out}; a fit needs three")
         return 1
 
-    print(f"{'program':24} {'rounds':>6} {'units':>7} {'objects':>8} {'file MiB':>8} | {'graal s':>7} {'fields s':>8} {'added s':>8} {'added %':>7} {'analysis +s':>11} | {'rss graal':>9} {'rss +GiB':>8} | ranges")
+    print(f"{'program':24} {'rounds':>6} {'units':>7} {'objects':>8} {'file MiB':>8} | {'graal s':>7} {'graal-ipo s':>11} {'added s':>8} {'added %':>7} {'analysis +s':>11} | {'rss graal':>9} {'rss +GiB':>8} | ranges")
     for r in table:
-        print(f"{r['program']:24} {r['rounds']:>6} {r['units']:>7,.0f} {r['objects']:>8,.0f} {r['file_mib']:>8.1f} | {r['graal_s']:>7.1f} {r['fields_s']:>8.1f} {r['added_s']:>+8.1f} {r['added_pct']:>+6.1f}% {r['analysis_added_s']:>+11.1f} | {r['rss_graal']:>9.1f} {r['rss_added']:>+8.1f} | {'apart' if r['apart'] else 'overlap'}")
+        print(f"{r['program']:24} {r['rounds']:>6} {r['units']:>7,.0f} {r['objects']:>8,.0f} {r['file_mib']:>8.1f} | {r['graal_s']:>7.1f} {r['ipo_s']:>11.1f} {r['added_s']:>+8.1f} {r['added_pct']:>+6.1f}% {r['analysis_added_s']:>+11.1f} | {r['rss_graal']:>9.1f} {r['rss_added']:>+8.1f} | {'apart' if r['apart'] else 'overlap'}")
     print("\nbuilds from (day, tool, fork): " + "; ".join(f"{d} {t} {f}" for d, t, f in sorted(sources)))
 
     units = [r["units"] for r in table]

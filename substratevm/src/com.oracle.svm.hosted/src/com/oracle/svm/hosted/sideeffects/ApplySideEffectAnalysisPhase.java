@@ -56,6 +56,7 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
     /**
      * @param only narrow calls only in methods with these name prefixes; all methods if empty
      * @param skip don't narrow calls in methods with these prefixes
+     * @param counts where the narrowed calls are listed for counts.txt; null when nothing is counted
      */
     ApplySideEffectAnalysisPhase(StepTimes times, KillSets killSets, String program, List<String> only, List<String> skip, CompiledCodeCounts counts) {
         super(times, "apply");
@@ -78,11 +79,13 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
                 LocationIdentity[] locations = killSets.killsOf(target);
                 if (locations != null) {
                     narrow(invoke, locations);
-                    calls.add(String.format("%s kills %s", Names.readableName(target.targetMethod()), shown(locations)));
+                    if (counts != null) {
+                        calls.add(String.format("%s kills %s", Names.readableName(target.targetMethod()), shown(locations)));
+                    }
                 }
             }
         }
-        if (!calls.isEmpty()) {
+        if (counts != null && !calls.isEmpty()) {
             Collections.sort(calls);
             counts.listChanges(graph, calls);
         }

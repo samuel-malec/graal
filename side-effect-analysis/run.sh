@@ -8,17 +8,14 @@
 #                              # one file of examples/
 #   LIE='LoadStoreElimination.countInto(LLoadStoreElimination$Counter;LLoadStoreElimination$Link;)V' ./run.sh LoadStoreElimination
 #                              # the control: a false claim that the method writes nothing must show in the output
-#   ONLY="graal fields" TAG=sym EXTRA="-H:-DeleteLocalSymbols" ./run.sh Awfy
+#   ONLY="graal graal-ipo" TAG=sym EXTRA="-H:-DeleteLocalSymbols" ./run.sh Awfy
 #                              # only some of the images, into out/awfy-sym/, with more native-image options
-#   KILLS_TXT=0 ./run.sh Awfy  # the fields image without kills.txt, which names every method: for timing builds
+#   COUNTS=0 ./run.sh Awfy     # nothing counted: graal is plain Native Image, graal-ipo what a user would build; for timing builds
+#   KILLS_TXT=0 ./run.sh Awfy  # graal-ipo counted, without kills.txt (which names every method)
 #
-# The images (ONLY, default "graal fields"):
-#   stock   the same builder without the feature
-#   graal   the feature on, nothing narrowed: the baseline whose loads are counted
-#   fields  every call narrowed to what its callees write (kill sets worked out in the image builder)
-#   none    every call narrowed to the VM's state only: an upper bound on what kill sets could free, never sound, so an image that
-#           prints something else than the JVM is not a failure of the build
-# No configuration models concurrency: every lock and volatile access counts as ordering this thread with another.
+# The images (ONLY, default "graal graal-ipo") are env.sh's: graal (Native Image, with COUNTS=1 the analysis loaded only to count),
+# graal-ipo (kill sets), graal-ipo-bound (the upper bound, never sound, so an image that prints something else than the JVM is not
+# a failure of the build). No image models concurrency: every lock and volatile access counts as ordering this thread with another.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env.sh"
 source "$HERE/provenance.sh"
 
@@ -34,19 +31,16 @@ if [[ -x "$PROGRAM/build.sh" ]]; then
     SOURCES=()
     SCOPE=""
 fi
-MODES=(graal fields)
+MODES=(graal graal-ipo)
 if [[ -n "${LIE:-}" ]]; then
-    MODES=(fields)
+    MODES=(graal-ipo)
 fi
 if [[ -n "${ONLY:-}" ]]; then
     read -r -a MODES <<< "$ONLY"
 fi
 read -r -a EXTRA_OPTIONS <<< "${EXTRA:-}"
 for mode in "${MODES[@]}"; do
-    case $mode in
-        stock|graal|fields|none) ;;
-        *) echo "error: unknown image $mode (stock, graal, fields, none)" >&2; exit 2 ;;
-    esac
+    check_image "$mode" || exit 2
 done
 
 rm -rf "$OUT"
@@ -69,20 +63,13 @@ run "$GRAALVM/bin/java" -cp "$OUT/classes" "$MAIN" > "$OUT/jvm.txt"
 for mode in "${MODES[@]}"; do
     mkdir -p "$OUT/$mode"
     # The side-effect analysis is a feature of this tree's image builder (SideEffectAnalysisFeature), switched on and configured
-    # with these options; stock leaves it out.
-    FEATURE=(-H:+SideEffectAnalysis -H:SideEffectAnalysisOutput="$OUT/$mode" -H:SideEffectAnalysisProgram="$SCOPE")
-    case $mode in
-        stock)  FEATURE=() ;;
-        graal)  FEATURE+=(-H:-SideEffectAnalysisNarrowCalls) ;;
-        fields) FEATURE+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build ${LIE:+"-H:SideEffectAnalysisClaimWritesNothing=$LIE"})
-                [[ ${KILLS_TXT:-1} == 0 ]] || FEATURE+=(-H:+SideEffectAnalysisWriteKillSets) ;;
-        none)   FEATURE+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
-    esac
+    # with the image's options (env.sh).
+    image_options "$mode" "$OUT/$mode" "$SCOPE"
     start=$(date +%s)
     if ! "$GRAALVM/bin/native-image" \
             -J--upgrade-module-path="$COMPILER" \
             -cp "$OUT/classes" -EHOME -EPATH \
-            -H:+UnlockExperimentalVMOptions "${FEATURE[@]}" \
+            -H:+UnlockExperimentalVMOptions ${IMAGE_OPTIONS[@]+"${IMAGE_OPTIONS[@]}"} \
             -H:-AOTTrivialInline "${EXTRA_OPTIONS[@]}" \
             "$MAIN" -o "$OUT/$mode/$NAME" > "$OUT/$mode.log" 2>&1; then
         tail -40 "$OUT/$mode.log"
