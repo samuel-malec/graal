@@ -46,6 +46,7 @@ import com.oracle.graal.pointsto.absint.StampSemantics;
 import jdk.graal.compiler.core.common.CompilationIdentifier;
 import jdk.graal.compiler.core.common.type.IntegerStamp;
 import jdk.graal.compiler.core.common.type.Stamp;
+import jdk.graal.compiler.core.common.type.StampFactory;
 import jdk.graal.compiler.core.test.GraalCompilerTest;
 import jdk.graal.compiler.nodes.ConstantNode;
 import jdk.graal.compiler.nodes.DeoptimizeNode;
@@ -157,6 +158,22 @@ public class FactApplierTest extends GraalCompilerTest {
         return y * 3 + 1;
     }
 
+    /**
+     * nonZero's result is never 0 though its range is all ints: a fact only a check for 0 can
+     * test.
+     */
+    public static int divideByNonZero(int x) {
+        return 1000 / nonZero(x);
+    }
+
+    @BytecodeParserNeverInline
+    static int nonZero(int x) {
+        if (x != 0) {
+            return x;
+        }
+        return 1;
+    }
+
     /** Plus one, for a fact the test makes up. */
     public static int plusOne(int x) {
         return x + 1;
@@ -169,8 +186,10 @@ public class FactApplierTest extends GraalCompilerTest {
 
     /** Whether facts are applied (apply mode) or checked (check mode). */
     private boolean foldIfs = true;
-    /** Whether plusOne gets a made-up fact instead of the analysis' facts. */
-    private boolean madeUp;
+    /** A made-up fact plusOne's parameter gets instead of the analysis' facts, if any. */
+    private IntegerStamp madeUp;
+    /** How many conditions the made-up fact's check needs. */
+    private int madeUpConditions;
     private final Map<String, FactApplier.Applied> applied = new HashMap<>();
     private final Map<String, Integer> values = new HashMap<>();
 
@@ -193,9 +212,10 @@ public class FactApplierTest extends GraalCompilerTest {
     /** Call results given to the compiler as Pi nodes keep the results the same. */
     @Test
     public void valueFactsKeepResults() {
-        runAll("scaledSmall", "narrowReturn");
+        runAll("scaledSmall", "narrowReturn", "divideByNonZero");
         Assert.assertEquals(1, (int) values.get("scaledSmall"));
         Assert.assertEquals(1, (int) values.get("narrowReturn"));
+        Assert.assertEquals(1, (int) values.get("divideByNonZero"));
     }
 
     /** In check mode, the same facts are checked and hold. */
@@ -206,14 +226,40 @@ public class FactApplierTest extends GraalCompilerTest {
         Assert.assertEquals(1, (int) values.get("scaledSmall"));
     }
 
+    /** In check mode, "never 0" with a range that includes 0 gets a check of its own, and holds. */
+    @Test
+    public void checkedNeverZeroHolds() {
+        foldIfs = false;
+        runAll("divideByNonZero");
+        Assert.assertEquals(1, (int) values.get("divideByNonZero"));
+    }
+
     /** A wrong fact is caught by its check: "x is in [0, 10]", called with 20. */
     @Test
     public void wrongFactIsCaught() {
+        assertCaught(IntegerStamp.create(32, 0, 10), 1, 5, 20);
+    }
+
+    /**
+     * A wrong "never 0" is caught where the range and masks allow 0: in all ints, as after
+     * {@code x != 0}, and in [-2, 1] (no bit common to -2 and 1, so the masks don't exclude 0),
+     * called with 0.
+     */
+    @Test
+    public void wrongNeverZeroIsCaught() {
+        IntegerStamp nonZero = (IntegerStamp) StampFactory.nonZeroInt();
+        assertCaught(nonZero, 1, -7, 0);
+        assertCaught(IntegerStamp.create(32, -2, 1).join(nonZero), 2, 1, 0);
+    }
+
+    /** plusOne with {@code fact} checked: {@code holds} passes the check, {@code wrong} fails it. */
+    private void assertCaught(IntegerStamp fact, int conditions, int holds, int wrong) {
         resetCache();
-        madeUp = true;
+        madeUp = fact;
+        madeUpConditions = conditions;
         ResolvedJavaMethod method = getResolvedJavaMethod("plusOne");
-        Assert.assertEquals(6, executeActual(method, null, 5).returnValue);
-        Assert.assertEquals(CAUGHT, executeActual(method, null, 20).returnValue);
+        Assert.assertEquals(holds + 1, executeActual(method, null, holds).returnValue);
+        Assert.assertEquals(CAUGHT, executeActual(method, null, wrong).returnValue);
     }
 
     /** In check mode, the dead sides of decided ifs get a sink instead of being folded. */
@@ -247,9 +293,9 @@ public class FactApplierTest extends GraalCompilerTest {
     @Override
     protected StructuredGraph parseForCompile(ResolvedJavaMethod method, CompilationIdentifier compilationId, OptionValues options) {
         StructuredGraph graph = super.parseForCompile(method, compilationId, options);
-        if (madeUp) {
-            FactApplier.ValueFact fact = new FactApplier.ValueFact(graph.getParameter(0), IntegerStamp.create(32, 0, 10), graph.start(), "x is in [0, 10]");
-            Assert.assertEquals(1, FactApplier.checkValues(List.of(fact), FactApplierTest::caught));
+        if (madeUp != null) {
+            FactApplier.ValueFact fact = new FactApplier.ValueFact(graph.getParameter(0), madeUp, graph.start(), "x is in " + madeUp);
+            Assert.assertEquals("conditions for " + madeUp, madeUpConditions, FactApplier.checkValues(List.of(fact), FactApplierTest::caught));
             return graph;
         }
         List<ResolvedJavaMethod> methods = new ArrayList<>();

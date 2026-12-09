@@ -42,6 +42,7 @@ import jdk.graal.compiler.nodes.IfNode;
 import jdk.graal.compiler.nodes.Invoke;
 import jdk.graal.compiler.nodes.InvokeWithExceptionNode;
 import jdk.graal.compiler.nodes.LogicConstantNode;
+import jdk.graal.compiler.nodes.LogicNegationNode;
 import jdk.graal.compiler.nodes.LogicNode;
 import jdk.graal.compiler.nodes.NodeView;
 import jdk.graal.compiler.nodes.ParameterNode;
@@ -251,8 +252,10 @@ public final class FactApplier {
     }
 
     /**
-     * Checks each fact where it starts to hold: a value outside the fact's range, or with bits its
-     * masks exclude, goes to what {@code sink} makes. Returns how many checks were put in.
+     * Checks each fact where it starts to hold: a value outside the fact's range, with bits its
+     * masks exclude, or 0 where the fact excludes it, goes to what {@code sink} makes. Every fact
+     * gets at least one check, so that apply mode never uses a fact check mode didn't test. Returns
+     * how many checks were put in.
      */
     public static int checkValues(List<ValueFact> facts, Sink sink) {
         int checks = 0;
@@ -261,7 +264,9 @@ public final class FactApplier {
             if (!node.isAlive() || !fact.after().isAlive()) {
                 continue;
             }
-            for (LogicNode holds : conditions(node, fact.stamp())) {
+            List<LogicNode> conditions = conditions(node, fact.stamp());
+            GraalError.guarantee(!conditions.isEmpty(), "no condition tests the fact %s", fact.claim());
+            for (LogicNode holds : conditions) {
                 insertCheck(fact.after(), holds, sink, fact::claim);
                 checks++;
             }
@@ -292,6 +297,11 @@ public final class FactApplier {
             /* Bits that must be set are set. */
             ValueNode required = AndNode.create(value, ConstantNode.forIntegerBits(bits, fact.mustBeSet()), NodeView.DEFAULT);
             conditions.add(graph.addOrUniqueWithInputs(IntegerEqualsNode.create(required, ConstantNode.forIntegerBits(bits, fact.mustBeSet()), NodeView.DEFAULT)));
+        }
+        if (!fact.contains(0) && fact.lowerBound() <= 0 && 0 <= fact.upperBound() && fact.mustBeSet() == 0 && own.contains(0)) {
+            /* Not 0, which the range and masks allow: what x != 0 tells (the stamp's "{!=0}"). */
+            LogicNode isZero = IntegerEqualsNode.create(value, ConstantNode.forIntegerBits(bits, 0), NodeView.DEFAULT);
+            conditions.add(graph.addOrUniqueWithInputs(LogicNegationNode.create(isZero)));
         }
         return conditions;
     }
