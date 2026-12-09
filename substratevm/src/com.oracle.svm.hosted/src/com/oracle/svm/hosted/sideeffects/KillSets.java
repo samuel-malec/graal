@@ -109,6 +109,21 @@ final class KillSets {
         return table == null ? 0 : table.size();
     }
 
+    /** Measurement only: whether a call to this method may write anything (its kill set is {@code any}, or it has no facts). */
+    boolean writesAnything(AnalysisMethod method) {
+        return table == null || table.writes(method) == null;
+    }
+
+    /** Measurement only: a method's index in blockers.txt, -1 if it has no facts. */
+    int indexOf(AnalysisMethod method) {
+        return table == null ? -1 : table.indexOf(method);
+    }
+
+    /** Measurement only: blockers.txt's lines (see {@link KillSetTable#blockerLines}); call after {@link #read}. */
+    List<String> blockerLines() {
+        return table.blockerLines();
+    }
+
     /** Makes the Graal locations of the image's fields and collects the VM state. */
     void useImage(HostedUniverse universe) {
         HostedField sessionState = null;

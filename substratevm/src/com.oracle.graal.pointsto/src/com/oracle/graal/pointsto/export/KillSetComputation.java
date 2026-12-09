@@ -59,9 +59,13 @@ final class KillSetComputation {
     /**
      * Works out the kill set of every method with facts: one whose graph was read, or whose flows
      * have calls. The locations are numbered in the order of their names, so each method's set lists
-     * them in that order.
+     * them in that order. {@code diagnose}: the table also keeps why each method blocks and its
+     * callees, for blockers.txt (measurement only; the kill sets are the same). {@code harmless}:
+     * measurement only and never sound, the methods whose names (as in kills.txt) start with one of
+     * these prefixes call nothing and block nothing; they keep their own writes. Empty for real kill
+     * sets.
      */
-    static KillSetTable compute(List<PointsToExport.Facts> all) {
+    static KillSetTable compute(List<PointsToExport.Facts> all, boolean diagnose, List<String> harmless) {
         PointsToExport.Facts[] known = all.stream().filter(f -> f.analysed || !f.callees.isEmpty()).toArray(PointsToExport.Facts[]::new);
         int n = known.length;
         AnalysisMethod[] methods = new AnalysisMethod[n];
@@ -97,11 +101,26 @@ final class KillSetComputation {
         int[][] callees = new int[n][];
         boolean[] blocked = new boolean[n];
         BitSet[] writes = new BitSet[n];
+        int leaves = 0;
         for (int m = 0; m < n; m++) {
             PointsToExport.Facts f = known[m];
-            callees[m] = withFacts(f.callees, method);
-            boolean callsWithoutFacts = callees[m].length < f.callees.size();
-            blocked[m] = f.blocks || callsWithoutFacts;
+            if (!harmless.isEmpty() && isHarmless(methods[m], harmless)) {
+                // What-if, never sound: a leaf that writes only what it writes itself.
+                callees[m] = new int[0];
+                blocked[m] = false;
+                leaves++;
+            } else {
+                callees[m] = withFacts(f.callees, method);
+                boolean callsWithoutFacts = callees[m].length < f.callees.size();
+                blocked[m] = f.blocks || callsWithoutFacts;
+                if (diagnose && callsWithoutFacts) {
+                    for (AnalysisMethod callee : f.callees) {
+                        if (!method.containsKey(callee)) {
+                            f.block("no-facts " + callee.format("%H.%n(%p)"));
+                        }
+                    }
+                }
+            }
             BitSet own = new BitSet(sorted.length);
             for (Object w : f.writes) {
                 own.set(location.get(w));
@@ -113,8 +132,28 @@ final class KillSetComputation {
         }
 
         boolean[] any = reaching(callees, blocked);
+        String[][] blockers = null;
+        if (diagnose) {
+            blockers = new String[n][];
+            for (int m = 0; m < n; m++) {
+                Set<String> why = known[m].blockers;
+                blockers[m] = why == null ? new String[0] : why.toArray(new String[0]);
+            }
+        }
         closeOverCallees(callees, any, writes);
-        return new KillSetTable(methods, method, any, writes, sorted, sortedNames);
+        PointsToExport.harmlessLeaves = leaves;
+        return new KillSetTable(methods, method, any, writes, sorted, sortedNames, blockers, diagnose ? callees : null);
+    }
+
+    /** Whether a method's name, as in kills.txt, starts with one of the what-if's prefixes. */
+    private static boolean isHarmless(AnalysisMethod method, List<String> prefixes) {
+        String name = StableNames.methodKey(method);
+        for (String prefix : prefixes) {
+            if (name.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The indices of the callees that have collected information. */

@@ -37,6 +37,7 @@ import jdk.graal.compiler.graph.Node;
 import jdk.graal.compiler.nodes.Invoke;
 import jdk.graal.compiler.nodes.InvokeWithExceptionNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
+import jdk.graal.compiler.nodes.cfg.ControlFlowGraph;
 import jdk.graal.compiler.nodes.java.ExceptionObjectNode;
 import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
@@ -52,19 +53,22 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
     private final List<String> only;
     private final List<String> skip;
     private final CompiledCodeCounts counts;
+    private final AnyCalls anyCalls;
 
     /**
      * @param only narrow calls only in methods with these name prefixes; all methods if empty
      * @param skip don't narrow calls in methods with these prefixes
      * @param counts where the narrowed calls are listed for counts.txt; null when nothing is counted
+     * @param anyCalls where the calls left {@code any} are recorded (measurement only); null when not diagnosed
      */
-    ApplySideEffectAnalysisPhase(StepTimes times, KillSets killSets, String program, List<String> only, List<String> skip, CompiledCodeCounts counts) {
+    ApplySideEffectAnalysisPhase(StepTimes times, KillSets killSets, String program, List<String> only, List<String> skip, CompiledCodeCounts counts, AnyCalls anyCalls) {
         super(times, "apply");
         this.killSets = killSets;
         this.program = program;
         this.only = only;
         this.skip = skip;
         this.counts = counts;
+        this.anyCalls = anyCalls;
     }
 
     @Override
@@ -74,6 +78,7 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
         }
         List<String> calls = new ArrayList<>();
         boolean narrows = narrowsIn(graph.method());
+        ControlFlowGraph cfg = null; // for the diagnosis only, made at its first call left any
         for (Node node : graph.getNodes()) {
             if (narrows && node instanceof Invoke invoke && invoke.callTarget() instanceof MethodCallTargetNode target) {
                 LocationIdentity[] locations = killSets.killsOf(target);
@@ -82,6 +87,14 @@ final class ApplySideEffectAnalysisPhase extends TimedPhase {
                     if (counts != null) {
                         calls.add(String.format("%s kills %s", Names.readableName(target.targetMethod()), shown(locations)));
                     }
+                    if (anyCalls != null) {
+                        anyCalls.narrowed();
+                    }
+                } else if (anyCalls != null) {
+                    if (cfg == null) {
+                        cfg = ControlFlowGraph.newBuilder(graph).connectBlocks(true).computeLoops(true).build();
+                    }
+                    anyCalls.record(graph, invoke, target, cfg);
                 }
             }
         }

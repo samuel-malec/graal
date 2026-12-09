@@ -68,7 +68,11 @@ image_options() {
                              IMAGE_OPTIONS+=(-H:-SideEffectAnalysisCountLoads)
                          elif [[ ${KILLS_TXT:-1} != 0 ]]; then
                              IMAGE_OPTIONS+=(-H:+SideEffectAnalysisWriteKillSets)
-                         fi ;;
+                         fi
+                         # DIAGNOSE=1: also blockers.txt and any-calls.txt (measurement only, the same kill sets and code)
+                         [[ ${DIAGNOSE:-0} == 0 ]] || IMAGE_OPTIONS+=(-H:+SideEffectAnalysisDiagnose)
+                         # WHATIF=<prefixes>: these methods taken as harmless leaves, never sound, only counted (label graal-ipo-whatif)
+                         [[ -z ${WHATIF:-} ]] || IMAGE_OPTIONS+=("-H:SideEffectAnalysisWhatIfHarmless=$WHATIF") ;;
         graal-ipo-bound) IMAGE_OPTIONS+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
     esac
 }

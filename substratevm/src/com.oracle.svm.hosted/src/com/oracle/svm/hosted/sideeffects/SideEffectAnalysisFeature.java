@@ -151,6 +151,18 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         @Option(help = "Also write kills.txt: each method's kill set by name, sorted, to check a build against another. Names every method, which costs time.", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<Boolean> SideEffectAnalysisWriteKillSets = new HostedOptionKey<>(false);
+
+        @Option(help = "Measurement only: write blockers.txt (each method's kill set, why it blocks and its callees) and any-calls.txt (each call left any " +
+                        "in the program's methods, with what its call-site callees or its receiver's type would leave). Changes no kill set and no compiled code. " +
+                        "Needs narrowed calls with KillSets=build; names every method.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<Boolean> SideEffectAnalysisDiagnose = new HostedOptionKey<>(false);
+
+        @Option(help = "Measurement only, never sound: the methods whose names (as kills.txt names them) start with one of these comma-separated prefixes " +
+                        "call nothing and block nothing in the kill sets, keeping their own writes, to count what a precise model of them could free. " +
+                        "The image may be wrong and must not be run; only its counts are read. Needs narrowed calls with KillSets=build.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<String> SideEffectAnalysisWhatIfHarmless = new HostedOptionKey<>("");
     }
 
     private final Path out = Path.of(Options.SideEffectAnalysisOutput.getValue());
@@ -159,16 +171,21 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     private final boolean overwrittenStores = Options.SideEffectAnalysisEliminateOverwrittenStores.getValue();
     private final String killSetsBy = Options.SideEffectAnalysisKillSets.getValue();
     private final boolean writeKillSets = Options.SideEffectAnalysisWriteKillSets.getValue();
+    private final boolean diagnose = Options.SideEffectAnalysisDiagnose.getValue();
     private final String lie = Options.SideEffectAnalysisClaimWritesNothing.getValue();
     private final List<String> only = prefixes(Options.SideEffectAnalysisOnlyMethods.getValue());
     private final List<String> skip = prefixes(Options.SideEffectAnalysisSkipMethods.getValue());
+    private final List<String> harmless = prefixes(Options.SideEffectAnalysisWhatIfHarmless.getValue());
     private final String label = !Options.SideEffectAnalysisLabel.getValue().isEmpty() ? Options.SideEffectAnalysisLabel.getValue()
-                    : !narrow ? "graal" : killSetsBy.equals("none") ? "graal-ipo-bound" : overwrittenStores ? "graal-ipo-dse" : "graal-ipo";
+                    : !narrow ? "graal" : killSetsBy.equals("none") ? "graal-ipo-bound" : !harmless.isEmpty() ? "graal-ipo-whatif"
+                                    : overwrittenStores ? "graal-ipo-dse" : "graal-ipo";
 
     private final StepTimes times = new StepTimes();
     private final KillSets killSets = new KillSets(program, Options.SideEffectAnalysisKillVMState.getValue(), Options.SideEffectAnalysisKillPlatformFields.getValue());
     /** What Graal leaves in the program's methods; null when nothing is counted. */
     private final CompiledCodeCounts counts = Options.SideEffectAnalysisCountLoads.getValue() ? new CompiledCodeCounts(program) : null;
+    /** The calls left any, with narrower views of their callees (measurement only); null unless diagnosed. */
+    private final AnyCalls anyCalls = diagnose ? new AnyCalls(killSets) : null;
     /** Methods that share a name in kills.txt, for timings.txt; -1 if kills.txt was not written. */
     private int sharedNames = -1;
     private int methodsSharingNames;
@@ -183,6 +200,14 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         if (narrow) {
             checkOptions();
         }
+        if (diagnose && !(narrow && killSetsBy.equals("build"))) {
+            throw UserError.abort("-H:+SideEffectAnalysisDiagnose needs narrowed calls with -H:SideEffectAnalysisKillSets=build");
+        }
+        if (!harmless.isEmpty() && !(narrow && killSetsBy.equals("build"))) {
+            throw UserError.abort("-H:SideEffectAnalysisWhatIfHarmless needs narrowed calls with -H:SideEffectAnalysisKillSets=build");
+        }
+        PointsToExport.diagnoseBlockers(diagnose);
+        PointsToExport.whatIfHarmless(harmless);
         if (narrow && killSetsBy.equals("build") && ((FeatureImpl.BeforeAnalysisAccessImpl) access).getBigBang() instanceof PointsToAnalysis bb) {
             PointsToExport.recordDuringAnalysis(bb);
         }
@@ -214,7 +239,7 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         times.time("export", start);
         PointsToExport.STEP_NANOS.forEach((step, stepNanos) -> times.add("export: " + step, stepNanos));
         killSets.read(table);
-        if (writeKillSets || !lie.isEmpty() || !only.isEmpty() || !skip.isEmpty()) {
+        if (writeKillSets || diagnose || !lie.isEmpty() || !only.isEmpty() || !skip.isEmpty()) {
             // Only these name methods; the kill sets themselves need no names.
             start = System.nanoTime();
             PointsToExport.nameMethods(universe);
@@ -232,6 +257,16 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
             sharedNames = text.sharedNames();
             methodsSharingNames = text.methodsSharingNames();
             times.time("kills.txt", start);
+        }
+        if (diagnose) {
+            start = System.nanoTime();
+            try {
+                Files.createDirectories(out);
+                Files.write(out.resolve("blockers.txt"), killSets.blockerLines());
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            times.time("blockers.txt (measurement only)", start);
         }
         if (!lie.isEmpty()) {
             for (AnalysisMethod method : universe.getMethods()) {
@@ -274,7 +309,7 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     /** The phases inserted after the inliners, in order: narrowing calls, then overwritten stores. */
     private List<Phase> highTierPhases() {
         List<Phase> phases = new ArrayList<>();
-        phases.add(new ApplySideEffectAnalysisPhase(times, killSets, program, only, skip, counts));
+        phases.add(new ApplySideEffectAnalysisPhase(times, killSets, program, only, skip, counts, anyCalls));
         if (overwrittenStores) {
             phases.add(new EliminateOverwrittenStoresPhase(times, program, counts));
         }
@@ -289,6 +324,11 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                 long start = System.nanoTime();
                 counts.write(out, label);
                 times.time("write counts (measurement only)", start);
+            }
+            if (anyCalls != null) {
+                long start = System.nanoTime();
+                anyCalls.write(out);
+                times.time("any-calls.txt (measurement only)", start);
             }
             Files.writeString(out.resolve("timings.txt"), timings());
         } catch (IOException e) {
@@ -314,6 +354,10 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         }
         if (narrow && killSetsBy.equals("none")) {
             timings.append(String.format("# every call kills only the VM's state: an upper bound for counting loads, not sound, the image must not be run%n"));
+        }
+        if (!harmless.isEmpty()) {
+            timings.append(String.format("# what-if, not sound, the image must not be run: %d methods taken as harmless leaves (%s)%n", PointsToExport.harmlessLeaves(),
+                            String.join(",", harmless)));
         }
         return timings;
     }

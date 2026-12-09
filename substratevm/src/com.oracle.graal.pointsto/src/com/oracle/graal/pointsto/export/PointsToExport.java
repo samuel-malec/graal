@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -60,6 +61,7 @@ import jdk.graal.compiler.nodes.NamedLocationIdentity;
 import jdk.graal.compiler.nodes.StartNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.extended.BytecodeExceptionNode;
+import jdk.graal.compiler.nodes.extended.ForeignCall;
 import jdk.graal.compiler.nodes.extended.MonitorEnter;
 import jdk.graal.compiler.nodes.extended.MonitorExit;
 import jdk.graal.compiler.nodes.java.AbstractNewObjectNode;
@@ -114,6 +116,38 @@ public final class PointsToExport {
 
     /** Fields in the graphs that are no field of the analysis and could not be looked up; their methods kill everything. */
     private static final AtomicInteger UNKNOWN_FIELDS = new AtomicInteger();
+
+    /** Measurement only: whether each method keeps why it blocks ({@link Facts#blockers}), for blockers.txt. */
+    private static volatile boolean diagnose;
+
+    /**
+     * Measurement only: whether every method keeps why it blocks, for
+     * {@link KillSetTable#blockerLines}. Changes no kill set. Call before {@link #recordDuringAnalysis}.
+     */
+    public static void diagnoseBlockers(boolean on) {
+        diagnose = on;
+    }
+
+    /** Measurement only, never sound: name prefixes of the methods taken as harmless leaves; empty for real kill sets. */
+    private static volatile List<String> harmless = List.of();
+
+    /** How many methods the last {@link #killSets} took as harmless leaves. */
+    static volatile int harmlessLeaves;
+
+    /**
+     * Measurement only, never sound: the methods whose names (as in kills.txt) start with one of
+     * {@code prefixes} call nothing and block nothing in the kill sets; they keep their own writes.
+     * Shows what a precise model of them could free; an image built so must not be run. Empty for
+     * real kill sets. Call before {@link #killSets}.
+     */
+    public static void whatIfHarmless(List<String> prefixes) {
+        harmless = List.copyOf(prefixes);
+    }
+
+    /** How many methods the last {@link #killSets} took as harmless leaves ({@link #whatIfHarmless}). */
+    public static int harmlessLeaves() {
+        return harmlessLeaves;
+    }
 
     /**
      * Starts recording each method's graph while the analysis builds its type flows, so that the kill
@@ -209,7 +243,7 @@ public final class PointsToExport {
         } else {
             start = step("facts", start);
         }
-        KillSetTable table = KillSetComputation.compute(facts);
+        KillSetTable table = KillSetComputation.compute(facts, diagnose, harmless);
         step("kill sets", start);
         return table;
     }
@@ -256,7 +290,7 @@ public final class PointsToExport {
         } catch (VirtualMachineError e) {
             throw e;
         } catch (Throwable t) {
-            f.blocks = true;
+            f.block(diagnose ? "no-graph" : null);
             body = null;
         }
         if (body != null) {
@@ -389,6 +423,14 @@ public final class PointsToExport {
         }
     }
 
+    /** Measurement only: what kind of node blocks, for blockers.txt; null when nothing is kept. */
+    private static String blockerKind(Node n) {
+        if (!diagnose) {
+            return null;
+        }
+        return n instanceof ForeignCall call ? simpleClassName(n) + " " + call.getDescriptor().getName() : simpleClassName(n);
+    }
+
     /** Receives what {@link #scan} finds in a node, before anything is looked up. */
     private interface Scanned {
         /** A field read or write; {@code ordered} for a volatile access. */
@@ -402,11 +444,11 @@ public final class PointsToExport {
         /** A call, by its outermost call site in the flows ({@link #flowBci}) and its target. */
         void call(int flowBci, ResolvedJavaMethod target);
 
-        /** A node that acquires, releases, or both. */
-        void synchronizes();
+        /** A node that acquires, releases, or both; {@code what} names its kind for blockers.txt, or is null. */
+        void synchronizes(String what);
 
-        /** A node that may kill any location. */
-        void unknown();
+        /** A node that may kill any location; {@code what} names its kind for blockers.txt, or is null. */
+        void unknown(String what);
 
         void kills(LocationIdentity location);
     }
@@ -432,7 +474,7 @@ public final class PointsToExport {
             }
             if (ordered) {
                 // A volatile read is an acquire, a volatile write a release.
-                f.blocks = true;
+                f.block(diagnose ? "volatile " + field.format("%H.%n") : null);
             }
         }
 
@@ -442,7 +484,7 @@ public final class PointsToExport {
                 f.writes.add(analysisField);
             } else {
                 UNKNOWN_FIELDS.incrementAndGet();
-                f.blocks = true;
+                f.block(diagnose ? "unknown-field " + field.format("%H.%n") : null);
             }
         }
 
@@ -466,18 +508,18 @@ public final class PointsToExport {
             // In compiled code a call whose flow the analysis has but never enabled or resolved can't
             // execute; a call with no flow at all is a call into code the analysis can't see.
             if (noTarget && !(compiled && found != null)) {
-                f.blocks = true;
+                f.block(diagnose ? "unresolved " + (target == null ? "<indirect>" : target.format("%H.%n(%p)")) : null);
             }
         }
 
         @Override
-        public void synchronizes() {
-            f.blocks = true;
+        public void synchronizes(String what) {
+            f.block(what == null ? null : "sync " + what);
         }
 
         @Override
-        public void unknown() {
-            f.blocks = true;
+        public void unknown(String what) {
+            f.block(what == null ? null : "unknown " + what);
         }
 
         @Override
@@ -544,13 +586,13 @@ public final class PointsToExport {
         }
 
         @Override
-        public void synchronizes() {
-            found.add(Scanned::synchronizes);
+        public void synchronizes(String what) {
+            found.add(to -> to.synchronizes(what));
         }
 
         @Override
-        public void unknown() {
-            found.add(Scanned::unknown);
+        public void unknown(String what) {
+            found.add(to -> to.unknown(what));
         }
 
         @Override
@@ -578,6 +620,8 @@ public final class PointsToExport {
          * effect with no name (no graph after the analysis included): a call to it may write anything.
          */
         boolean blocks;
+        /** Measurement only ({@link #diagnoseBlockers}): why it blocks, a kind and a detail each; null if it doesn't, or nothing is kept. */
+        Set<String> blockers;
         /** The fields ({@link AnalysisField}), array kinds ({@link JavaKind}) and VM locations ({@link LocationIdentity}) it writes. */
         final Set<Object> writes = new HashSet<>();
         /** Every target the analysis considers possible for its calls. */
@@ -585,6 +629,17 @@ public final class PointsToExport {
 
         Facts(AnalysisMethod method) {
             this.method = method;
+        }
+
+        /** Something in it forces a call to it to kill everything; {@code why} is kept for blockers.txt unless null. */
+        void block(String why) {
+            blocks = true;
+            if (why != null) {
+                if (blockers == null) {
+                    blockers = new TreeSet<>();
+                }
+                blockers.add(why);
+            }
         }
     }
 
@@ -603,14 +658,14 @@ public final class PointsToExport {
      */
     private static void effects(Node n, Scanned found) {
         if (synchronizes(n)) {
-            found.synchronizes();
+            found.synchronizes(blockerKind(n));
             return;
         }
         if (MemoryKill.isMemoryKill(n)) {
             LocationIdentity[] killed = MemoryKill.isMultiMemoryKill(n) ? MemoryKill.asMultiMemoryKill(n).getKilledLocationIdentities()
                             : new LocationIdentity[]{MemoryKill.asSingleMemoryKill(n).getKilledLocationIdentity()};
             if (Arrays.stream(killed).anyMatch(LocationIdentity::isAny)) {
-                found.unknown();
+                found.unknown(blockerKind(n));
                 return;
             }
             for (LocationIdentity killedLocation : killed) {

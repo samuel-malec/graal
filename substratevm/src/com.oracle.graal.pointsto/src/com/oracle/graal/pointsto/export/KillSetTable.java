@@ -56,8 +56,12 @@ public final class KillSetTable {
     private final String[] names;
     /** Per method, its locations as an array, made on first use. */
     private final AtomicReferenceArray<Object[]> writes;
+    /** Measurement only: per method, why it blocks (empty if it doesn't); null unless diagnosed. */
+    private final String[][] blockers;
+    /** Measurement only: per method, the indices of its callees with facts; null unless diagnosed. */
+    private final int[][] callees;
 
-    KillSetTable(AnalysisMethod[] methods, Map<AnalysisMethod, Integer> index, boolean[] any, BitSet[] written, Object[] locations, String[] names) {
+    KillSetTable(AnalysisMethod[] methods, Map<AnalysisMethod, Integer> index, boolean[] any, BitSet[] written, Object[] locations, String[] names, String[][] blockers, int[][] callees) {
         this.methods = methods;
         this.index = index;
         this.any = any;
@@ -65,11 +69,51 @@ public final class KillSetTable {
         this.locations = locations;
         this.names = names;
         this.writes = new AtomicReferenceArray<>(methods.length);
+        this.blockers = blockers;
+        this.callees = callees;
     }
 
     /** The number of methods with facts. */
     public int size() {
         return methods.length;
+    }
+
+    /** A method's index in {@link #blockerLines}, or -1 if it has no facts. */
+    public int indexOf(AnalysisMethod method) {
+        Integer m = index.get(method);
+        return m == null ? -1 : m;
+    }
+
+    /** Whether the table keeps why methods block, for {@link #blockerLines}. */
+    public boolean diagnosed() {
+        return blockers != null;
+    }
+
+    /**
+     * Measurement only: {@code blockers.txt}, one line per method with facts, in index order: the
+     * index, the name as in {@code kills.txt}, {@code any} or the number of locations it writes,
+     * why it blocks ({@code " | "}-separated, each a kind and a detail; {@code -} if it doesn't),
+     * and the indices of its callees with facts (comma-separated; {@code -} if none). Enough to work
+     * out again which methods are {@code any} and through which callee. Call
+     * {@link PointsToExport#nameMethods} first.
+     */
+    public List<String> blockerLines() {
+        List<String> lines = new ArrayList<>(methods.length + 1);
+        lines.add("# index\tname\tany or the number of locations written\tblockers\tcallees with facts");
+        for (int m = 0; m < methods.length; m++) {
+            StringBuilder line = new StringBuilder().append(m).append('\t').append(StableNames.methodKey(methods[m])).append('\t');
+            line.append(any[m] ? "any" : Integer.toString(written[m].cardinality())).append('\t');
+            line.append(blockers[m].length == 0 ? "-" : String.join(" | ", blockers[m])).append('\t');
+            if (callees[m].length == 0) {
+                line.append('-');
+            } else {
+                for (int i = 0; i < callees[m].length; i++) {
+                    line.append(i == 0 ? "" : ",").append(callees[m][i]);
+                }
+            }
+            lines.add(line.toString());
+        }
+        return lines;
     }
 
     /**
