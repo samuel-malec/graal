@@ -2,9 +2,9 @@
 
 Usage:
     python3 programs/awfy/time.py out/awfy [--runs 5] [--iterations 20]
-    python3 programs/awfy/time.py --image graal=out/a/graal/a --image skip=out/b/fields/b --benchmark Permute
+    python3 programs/awfy/time.py --image graal=out/a/graal/a --image skip=out/b/graal-ipo/b --benchmark Permute
 
-Runs every image run.sh built (stock, graal, fields, none), the
+Runs every image run.sh built (graal, graal-ipo, graal-ipo-bound; stock, fields and none in builds before 3 Dec 2026), the
 images taking turns run by run so that the machine's drift touches them
 alike. Each run measures each benchmark --iterations times at the size the
 suite benchmarks with. The first iteration of a run is left out, and the
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODES = ("graal", "fields", "stock", "none")
+MODES = ("graal", "graal-ipo", "graal-ipo-bound", "stock", "fields", "none")
 
 
 def main() -> int:

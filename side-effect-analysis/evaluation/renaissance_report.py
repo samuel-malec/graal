@@ -1,4 +1,4 @@
-"""The run time of the Renaissance images of graal and fields: what renaissance_run.py kept, per benchmark.
+"""The run time of the Renaissance images of graal and graal-ipo: what renaissance_run.py kept, per benchmark.
 
 Usage:
     python3 side-effect-analysis/evaluation/renaissance_report.py side-effect-analysis/out/renaissance-run/<day> [more result directories] [--tsv runs.tsv]
@@ -6,7 +6,7 @@ Usage:
 The score of one process is the mean of its last N iterations, N as mx takes it (min(20, iterations, max(6, 40% of the iterations)),
 getExtraIterationCount in mx_benchmark.py); the score of an image is the median over its processes (the repeats); the score of a
 configuration is the median over its images (the rounds, three builds of the same bundle), with the range of the rounds next to it.
-`fields` differs from `graal` outside the noise when the ranges of the rounds do not overlap, as for the build times; with the
+`graal-ipo` differs from `graal` outside the noise when the ranges of the rounds do not overlap, as for the build times; with the
 processes of one image spread over the whole run, the range of the rounds also contains the drift of the machine. The first
 iteration is reported on its own. A process that failed (exit status, a missing or failed iteration) is listed and left out. So is a
 process named in --exclude (a file of lines `benchmark config round repeat reason`; `#` starts a comment), which is for a process that
@@ -58,7 +58,9 @@ def main() -> int:
     parser.add_argument("results", nargs="+", type=Path, help="result directories (or results.jsonl files) of renaissance_run.py")
     parser.add_argument("--tsv", type=Path, help="write one row per benchmark")
     parser.add_argument("--exclude", type=Path, help="processes to leave out, one `benchmark config round repeat reason` per line")
+    parser.add_argument("--images", default="graal,graal-ipo", help="the baseline and the image with kill sets (graal,fields for runs before 3 Dec 2026)")
     args = parser.parse_args()
+    base, ipo = args.images.split(",")
 
     rows = read(args.results)
     left_out = excluded(args.exclude)
@@ -75,24 +77,25 @@ def main() -> int:
         runs[r["benchmark"]][r["config"]][r["round"]].append(score(r["times_ms"]))
         firsts[r["benchmark"]][r["config"]].append(r["times_ms"][0])
 
-    header = f"{'benchmark':18} {'iters':>5} {'procs':>9} | {'graal ms':>9} {'rounds':>13} | {'fields ms':>9} {'rounds':>13} | {'fields-graal':>12} {'outside':>8} | {'1st iter graal':>14} {'fields':>9}"
+    header = (f"{'benchmark':18} {'iters':>5} {'procs':>9} | {base + ' ms':>9} {'rounds':>13} | {ipo + ' ms':>12} {'rounds':>13} | {ipo + '-' + base:>15} {'outside':>8} | "
+              f"{'1st iter ' + base:>14} {ipo:>9}")
     print(header)
     table = []
     for benchmark in runs:
         per_config = {}
-        for config in ("graal", "fields"):
+        for config in (base, ipo):
             images = {k: statistics.median(v) for k, v in runs[benchmark][config].items()}
             per_config[config] = images
-        if not per_config["graal"] or not per_config["fields"]:
+        if not per_config[base] or not per_config[ipo]:
             continue
-        g, f = per_config["graal"], per_config["fields"]
+        g, f = per_config[base], per_config[ipo]
         gm, fm = statistics.median(g.values()), statistics.median(f.values())
         outside = max(g.values()) < min(f.values()) or max(f.values()) < min(g.values())
-        procs = f"{sum(len(v) for v in runs[benchmark]['graal'].values())}+{sum(len(v) for v in runs[benchmark]['fields'].values())}"
+        procs = f"{sum(len(v) for v in runs[benchmark][base].values())}+{sum(len(v) for v in runs[benchmark][ipo].values())}"
         n = next(r for r in rows if r["benchmark"] == benchmark)["iterations_asked"]
-        first_g, first_f = statistics.median(firsts[benchmark]["graal"]), statistics.median(firsts[benchmark]["fields"])
+        first_g, first_f = statistics.median(firsts[benchmark][base]), statistics.median(firsts[benchmark][ipo])
         diff = 100 * (fm - gm) / gm
-        print(f"{benchmark:18} {n:>5} {procs:>9} | {gm:>9.1f} {span(list(g.values())):>13} | {fm:>9.1f} {span(list(f.values())):>13} | {diff:>+11.1f}% {'yes' if outside else 'no':>8} | {first_g:>14.0f} {first_f:>9.0f}")
+        print(f"{benchmark:18} {n:>5} {procs:>9} | {gm:>9.1f} {span(list(g.values())):>13} | {fm:>12.1f} {span(list(f.values())):>13} | {diff:>+14.1f}% {'yes' if outside else 'no':>8} | {first_g:>14.0f} {first_f:>9.0f}")
         table.append((benchmark, n, procs, gm, span(list(g.values())), fm, span(list(f.values())), diff, outside, first_g, first_f))
     if failures:
         print("\nfailed processes (left out):")
@@ -103,7 +106,7 @@ def main() -> int:
         for r in disturbed:
             print(f"  {r['benchmark']} {r['config']} r{r['round']} #{r['repeat']}: {left_out[(r['benchmark'], r['config'], r['round'], r['repeat'])]}")
     if args.tsv:
-        lines =["benchmark\titerations\tprocesses\tgraal_ms\tgraal_rounds\tfields_ms\tfields_rounds\tdiff_percent\toutside_range\tfirst_graal_ms\tfirst_fields_ms"]
+        lines = [f"benchmark\titerations\tprocesses\t{base}_ms\t{base}_rounds\t{ipo}_ms\t{ipo}_rounds\tdiff_percent\toutside_range\tfirst_{base}_ms\tfirst_{ipo}_ms"]
         lines += ["\t".join(str(x) if not isinstance(x, float) else f"{x:.3f}" for x in row) for row in table]
         args.tsv.write_text("\n".join(lines) + "\n")
     return 0

@@ -4,13 +4,13 @@ name in two packages) shared a line, which counted only the method compiled last
 kills.txt does and list the short names several methods share in short-names.txt, so one build shows both namings.
 
 Usage:
-    python3 side-effect-analysis/evaluation/short_names.py petclinic=out/petclinic-r1/graal/graal,out/petclinic-r1/fields/fields
-    python3 side-effect-analysis/evaluation/short_names.py javac=out/javac-cost-graal-r1/graal,out/javac-cost-fields-r1/fields scrabble=...
+    python3 side-effect-analysis/evaluation/short_names.py petclinic=out/petclinic-r1/graal/graal,out/petclinic-r1/graal-ipo/graal-ipo
+    python3 side-effect-analysis/evaluation/short_names.py javac=out/javac-cost-graal-r1/graal,out/javac-cost-graal-ipo-r1/graal-ipo scrabble=...
 
-Each argument is a program's name and its graal and fields image directories, each with counts.txt and short-names.txt. For
+Each argument is a program's name and its graal and graal-ipo image directories, each with counts.txt and short-names.txt. For
 each image: the methods and loads counts.txt lists, the short names that stand for several methods, those methods and their
 loads, and what a build with short names would have left out of the loads: one method per short name was counted, whichever was
-compiled last, so between the loads of all but the largest and of all but the smallest. Then fields against graal: the change
+compiled last, so between the loads of all but the largest and of all but the smallest. Then graal-ipo against graal: the change
 in the loads with every method counted, and the range a build with short names could have shown instead.
 """
 
@@ -61,39 +61,39 @@ def row(program: str, label: str, image: Image) -> str:
             f" | {image.least_left_out:>6}-{image.most_left_out:<6} ({share})")
 
 
-def change(graal: Image, fields: Image) -> str:
-    """fields against graal with every method counted, and the range with short names: each image left out least..most."""
-    full = fields.loads - graal.loads
-    low = (fields.loads - fields.most_left_out) - (graal.loads - graal.least_left_out)
-    high = (fields.loads - fields.least_left_out) - (graal.loads - graal.most_left_out)
+def change(graal: Image, ipo: Image) -> str:
+    """graal-ipo against graal with every method counted, and the range with short names: each image left out least..most."""
+    full = ipo.loads - graal.loads
+    low = (ipo.loads - ipo.most_left_out) - (graal.loads - graal.least_left_out)
+    high = (ipo.loads - ipo.least_left_out) - (graal.loads - graal.most_left_out)
     def pct(n: int) -> str:
         return f"{n / graal.loads:+.2%}" if graal.loads else "-"
-    return f"{'':24} fields - graal: {full:+d} loads ({pct(full)}) with every method counted; with short names {low:+d} to {high:+d} ({pct(low)} to {pct(high)})"
+    return f"{'':24} graal-ipo - graal: {full:+d} loads ({pct(full)}) with every method counted; with short names {low:+d} to {high:+d} ({pct(low)} to {pct(high)})"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("programs", nargs="+", metavar="NAME=GRAAL,FIELDS", help="a program's name and its graal and fields image directories")
+    parser.add_argument("programs", nargs="+", metavar="NAME=GRAAL,GRAAL_IPO", help="a program's name and its graal and graal-ipo image directories")
     args = parser.parse_args()
 
     print(f"{'program':24} {'image':6} {'methods':>8} {'loads':>8} | {'short names for several methods':>22} | loads short names leave out")
     print(f"{'':24} {'':6} {'':>8} {'':>8} | {'names':>6} {'methods':>7} {'loads':>7} | {'least-most':13} (share of the loads)")
-    totals = {"graal": Image(0, 0, 0, 0, 0, 0, 0), "fields": Image(0, 0, 0, 0, 0, 0, 0)}
+    totals = {"graal": Image(0, 0, 0, 0, 0, 0, 0), "graal-ipo": Image(0, 0, 0, 0, 0, 0, 0)}
     for spec in args.programs:
         program, _, paths = spec.partition("=")
         directories = [Path(p) for p in paths.split(",")]
         if not program or len(directories) != 2:
             parser.error(f"{spec}: expected NAME=GRAAL,FIELDS")
-        graal, fields = read(directories[0]), read(directories[1])
+        graal, ipo = read(directories[0]), read(directories[1])
         print(row(program, "graal", graal))
-        print(row("", "fields", fields))
-        print(change(graal, fields))
+        print(row("", "ipo", ipo))
+        print(change(graal, ipo))
         totals["graal"] += graal
-        totals["fields"] += fields
+        totals["graal-ipo"] += ipo
     if len(args.programs) > 1:
         print(row("all", "graal", totals["graal"]))
-        print(row("", "fields", totals["fields"]))
-        print(change(totals["graal"], totals["fields"]))
+        print(row("", "ipo", totals["graal-ipo"]))
+        print(change(totals["graal"], totals["graal-ipo"]))
     return 0
 
 

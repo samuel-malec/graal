@@ -5,7 +5,7 @@ about 0.1 s); the table shows the median wall time per compile and each image ag
 
 Usage:
     taskset -c 4-7 python3 side-effect-analysis/evaluation/time_javac.py side-effect-analysis/out/javac-cost-graal-r1 \\
-        side-effect-analysis/out/javac-cost-fields-r1 --runs 10
+        side-effect-analysis/out/javac-cost-graal-ipo-r1 --runs 10
 
 Each argument is a build directory of cost-javac.sh, holding <config>/javac.
 """

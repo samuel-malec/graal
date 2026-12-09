@@ -2,8 +2,8 @@
 field stores, calls, and where two images differ.
 
 Usage:
-    python3 side-effect-analysis/evaluation/counts.py side-effect-analysis/out/awfy-o3/{graal,fields}/counts.txt
-    python3 side-effect-analysis/evaluation/counts.py side-effect-analysis/out/awfy-o3/{graal,fields}/counts.txt --diff --match Queens
+    python3 side-effect-analysis/evaluation/counts.py side-effect-analysis/out/awfy-o3/{graal,graal-ipo}/counts.txt
+    python3 side-effect-analysis/evaluation/counts.py side-effect-analysis/out/awfy-o3/{graal,graal-ipo}/counts.txt --diff --match Queens
 
 Each counts.txt lists, for every method the image compiled, the calls, the stores (writes) and the loads (reads)
 left in its graph: a field with `×n` is accessed n times, `(loop)` marks the accesses inside a loop. The table has

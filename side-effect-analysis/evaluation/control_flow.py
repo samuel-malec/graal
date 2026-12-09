@@ -1,8 +1,8 @@
 """Control flow and loops, image against image: what Graal leaves of the branches, and which loads left a loop.
 
 Usage:
-    python3 side-effect-analysis/evaluation/control_flow.py side-effect-analysis/out/awfy-ctl/{graal,fields}
-    python3 side-effect-analysis/evaluation/control_flow.py side-effect-analysis/out/awfy-ctl/{graal,fields} --methods 10
+    python3 side-effect-analysis/evaluation/control_flow.py side-effect-analysis/out/awfy-ctl/{graal,graal-ipo}
+    python3 side-effect-analysis/evaluation/control_flow.py side-effect-analysis/out/awfy-ctl/{graal,graal-ipo} --methods 10
 
 Each image directory holds control.txt (for every method the image compiled: blocks, control-flow edges, ifs, switches,
 loops, calls with an exception edge, deoptimizations, counted at the end of the low tier) and sites.txt (every field load

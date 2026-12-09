@@ -1,7 +1,7 @@
 """Spring PetClinic images under load: the pages they answer, how fast they start, and how many requests per second they serve.
 
 Usage:
-    python3 side-effect-analysis/frameworks/petclinic_load.py --image graal=out/petclinic/graal/image --image fields=out/petclinic/fields/image \\
+    python3 side-effect-analysis/frameworks/petclinic_load.py --image graal=out/petclinic/graal/image --image graal-ipo=out/petclinic/graal-ipo/image \\
         [--runs 5] [--seconds 30] [--warmup 15] [--clients 16]
 
 Each run starts every image in turn as a fresh process (an empty in-memory database), pinned to the server's cores, fetches some

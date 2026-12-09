@@ -3,9 +3,9 @@ pontos04, with nothing else running; reads the images, builds nothing.
 
 Usage:
     python3 renaissance_run.py [--builds side-effect-analysis/out/renaissance] [--out side-effect-analysis/out/renaissance-run]
-        [--benchmarks a,b] [--configs graal,fields] [--rounds 1,2,3] [--repeats 5] [--first-repeat 1] [--cpus 4-7] [--heap 8g]
+        [--benchmarks a,b] [--configs graal,graal-ipo] [--rounds 1,2,3] [--repeats 5] [--first-repeat 1] [--cpus 4-7] [--heap 8g]
 
-Per benchmark the images take turns (graal r1, fields r1, graal r2, ..., then again for the next repeat), so that a drift of the machine
+Per benchmark the images take turns (graal r1, graal-ipo r1, graal r2, ..., then again for the next repeat), so that a drift of the machine
 is spread over the images instead of falling on one; each process is pinned to --cpus and starts only when the machine is idle (below 1.5 busy cores over five seconds). A
 process runs the benchmark for the number of iterations mx runs it (the table below, from mx_sdk_benchmark.py of the graal tree) and
 the harness validates the result of every iteration; a process whose exit status is not 0, or that prints no completed iteration, is
@@ -25,7 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parent / "out"  # run.sh's and the drivers' output
 BUILDS = OUT / "renaissance"
-CONFIGS = ("graal", "fields")
+CONFIGS = ("graal", "graal-ipo")
 
 # iterations per benchmark, as mx runs them (_renaissanceConfig in sdk/mx.sdk/mx_sdk_benchmark.py)
 ITERATIONS = {

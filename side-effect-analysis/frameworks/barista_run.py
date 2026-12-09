@@ -1,14 +1,14 @@
-"""Start every Barista image the builds left (graal and fields, rounds 1-3), send each the requests of its workload, and compare the answers between the
+"""Start every Barista image the builds left (graal and graal-ipo, rounds 1-3), send each the requests of its workload, and compare the answers between the
 images of one application. Run where the images are (pontos04); it reads the images, builds nothing, and stops every server it starts.
 
 Usage:
-    python3 side-effect-analysis/frameworks/barista_run.py [--out DIR] [--apps a,b] [--rounds 1,2,3] [--cpus 4-7] [--builds DIR] [--configs graal,fields]
+    python3 side-effect-analysis/frameworks/barista_run.py [--out DIR] [--apps a,b] [--rounds 1,2,3] [--cpus 4-7] [--builds DIR] [--configs graal,graal-ipo]
     python3 side-effect-analysis/evaluation/barista_compare.py <the directory it prints>
 
 The images are the ones of barista.sh (--builds, default side-effect-analysis/out/barista: <app>-r<k>/<config>/image, made with TAG=r<k>); the bundles' workloads
 are in $BARISTA (default ~/eval/barista), as for barista.sh. An image counts as running when it answers its first request, and as right when every answer
 (status code and a hash of the body) equals the answers of the other images of the application, `graal` against `graal` included (the control: bodies that
-differ between two images of the same configuration are not ours). The images take turns (graal r1, fields r1, graal r2, ...), one at a time, pinned to
+differ between two images of the same configuration are not ours). The images take turns (graal r1, graal-ipo r1, graal r2, ...), one at a time, pinned to
 --cpus, each in its own scratch directory (dropwizard writes its H2 database into the working directory). Every answer's body is kept for barista_compare.py.
 The time to the first answer and the resident set after the requests are recorded as seen, one start each; they are not a measurement.
 """
@@ -208,7 +208,7 @@ def main() -> int:
     parser.add_argument("--rounds", default="1,2,3")
     parser.add_argument("--cpus", default="4-7")
     parser.add_argument("--builds", type=Path, default=OUT / "barista")
-    parser.add_argument("--configs", default="graal,fields")
+    parser.add_argument("--configs", default="graal,graal-ipo")
     args = parser.parse_args()
     configs = args.configs.split(",")
 

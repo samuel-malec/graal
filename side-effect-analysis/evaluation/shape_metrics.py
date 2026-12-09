@@ -1,8 +1,8 @@
 """What our facts change in the code Graal leaves, measured with the inlining and the unrolling held apart.
 
 Usage:
-    python3 side-effect-analysis/evaluation/shape_metrics.py side-effect-analysis/out/awfy-ctl/{graal,fields}
-    python3 side-effect-analysis/evaluation/shape_metrics.py side-effect-analysis/out/awfy-ctl/{graal,fields} --method Queens.placeQueen
+    python3 side-effect-analysis/evaluation/shape_metrics.py side-effect-analysis/out/awfy-ctl/{graal,graal-ipo}
+    python3 side-effect-analysis/evaluation/shape_metrics.py side-effect-analysis/out/awfy-ctl/{graal,graal-ipo} --method Queens.placeQueen
     python3 side-effect-analysis/evaluation/shape_metrics.py --repeat side-effect-analysis/out/awfy-lap{,2,3}/graal    # what repeats between builds
     python3 side-effect-analysis/evaluation/shape_metrics.py --sweep side-effect-analysis/out/awfy-*                    # a line for each setting
 
@@ -226,12 +226,12 @@ def compare(args: argparse.Namespace) -> int:
 
 
 def sweep(args: argparse.Namespace) -> int:
-    """One line for each setting (a directory holding graal/ and fields/): what changed, place by place, whatever the inlining."""
+    """One line for each setting (a directory holding graal/ and graal-ipo/, or fields/ before 3 Dec 2026): what changed, place by place, whatever the inlining."""
     print(f"{'setting':20} {'same/both':>9} {'excluded':>8} | {'load places':>16} {'in loops':>16} {'hoisted':>7} {'differs':>11} | {'if places':>16} {'call places':>12} | {'raw loads':>16} {'raw edges':>16}")
     print(f"{'':20} {'methods':>9} {'loads':>8} | all methods, matched call site by call site{'':6} | same-inlining methods{'':8} | same-inlining methods")
     for directory in args.images:
         try:
-            base, other = Image(directory / "graal"), Image(directory / "fields")
+            base, other = Image(directory / "graal"), Image(directory / ("graal-ipo" if (directory / "graal-ipo").is_dir() else "fields"))
         except FileNotFoundError:
             print(f"{directory.name:20} (no images)")
             continue
@@ -274,7 +274,7 @@ def repeat(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("images", nargs="+", type=Path, help="image directories (side-effect-analysis/out/<name>/<mode>)")
-    parser.add_argument("--sweep", action="store_true", help="one line per setting: the directories hold graal/ and fields/ each")
+    parser.add_argument("--sweep", action="store_true", help="one line per setting: the directories hold graal/ and graal-ipo/ each")
     parser.add_argument("--repeat", action="store_true", help="compare builds of one image with each other instead of two images")
     parser.add_argument("--exclude", action="append", default=["Awfy.main"], help="method name prefixes left out (default: Awfy.main, the harness, whose size varies between builds)")
     parser.add_argument("--method", action="append", default=[], help="a method name prefix to list in detail")
