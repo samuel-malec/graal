@@ -72,7 +72,10 @@ image_options() {
                          # DIAGNOSE=1: also blockers.txt and any-calls.txt (measurement only, the same kill sets and code)
                          [[ ${DIAGNOSE:-0} == 0 ]] || IMAGE_OPTIONS+=(-H:+SideEffectAnalysisDiagnose)
                          # WHATIF=<prefixes>: these methods taken as harmless leaves, never sound, only counted (label graal-ipo-whatif)
-                         [[ -z ${WHATIF:-} ]] || IMAGE_OPTIONS+=("-H:SideEffectAnalysisWhatIfHarmless=$WHATIF") ;;
+                         [[ -z ${WHATIF:-} ]] || IMAGE_OPTIONS+=("-H:SideEffectAnalysisWhatIfHarmless=$WHATIF")
+                         # EXC=1: the exception model (label graal-ipo-exc); EXC_VT=1 also assumes a virtual thread's carrier is fixed
+                         [[ ${EXC:-0} == 0 ]] || IMAGE_OPTIONS+=(-H:+SideEffectAnalysisExceptionModel)
+                         [[ ${EXC_VT:-0} == 0 ]] || IMAGE_OPTIONS+=(-H:+SideEffectAnalysisAssumeVirtualThreadMount) ;;
         graal-ipo-bound) IMAGE_OPTIONS+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
     esac
 }

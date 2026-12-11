@@ -55,11 +55,15 @@ import com.oracle.graal.pointsto.phases.InlineBeforeAnalysis;
 
 import jdk.graal.compiler.debug.DebugContext;
 import jdk.graal.compiler.graph.Node;
+import jdk.graal.compiler.nodes.CallTargetNode;
 import jdk.graal.compiler.nodes.FieldLocationIdentity;
 import jdk.graal.compiler.nodes.Invoke;
 import jdk.graal.compiler.nodes.NamedLocationIdentity;
+import jdk.graal.compiler.nodes.ParameterNode;
+import jdk.graal.compiler.nodes.ReturnNode;
 import jdk.graal.compiler.nodes.StartNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
+import jdk.graal.compiler.nodes.ValueNode;
 import jdk.graal.compiler.nodes.extended.BytecodeExceptionNode;
 import jdk.graal.compiler.nodes.extended.ForeignCall;
 import jdk.graal.compiler.nodes.extended.MonitorEnter;
@@ -67,14 +71,17 @@ import jdk.graal.compiler.nodes.extended.MonitorExit;
 import jdk.graal.compiler.nodes.java.AbstractNewObjectNode;
 import jdk.graal.compiler.nodes.java.AccessFieldNode;
 import jdk.graal.compiler.nodes.java.AccessIndexedNode;
+import jdk.graal.compiler.nodes.java.AccessMonitorNode;
 import jdk.graal.compiler.nodes.java.ArrayLengthNode;
 import jdk.graal.compiler.nodes.java.ExceptionObjectNode;
 import jdk.graal.compiler.nodes.java.FinalFieldBarrierNode;
 import jdk.graal.compiler.nodes.java.LoadFieldNode;
 import jdk.graal.compiler.nodes.java.LoadIndexedNode;
+import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.graal.compiler.nodes.memory.MemoryAccess;
 import jdk.graal.compiler.nodes.memory.MemoryKill;
 import jdk.graal.compiler.nodes.memory.OrderedMemoryAccess;
+import jdk.graal.compiler.nodes.util.GraphUtil;
 import jdk.graal.compiler.nodes.virtual.CommitAllocationNode;
 import jdk.graal.compiler.replacements.nodes.BasicArrayCopyNode;
 import jdk.graal.compiler.replacements.nodes.ObjectClone;
@@ -134,6 +141,25 @@ public final class PointsToExport {
     /** How many methods the last {@link #killSets} took as harmless leaves. */
     static volatile int harmlessLeaves;
 
+    /** The exception model's rules, or null when it is off ({@link #exceptionModel}). */
+    private static volatile ExceptionModel exceptionModel;
+
+    /**
+     * Turns the exception model on (null: off). Each method then also gets the facts about its
+     * receiver: whether it may escape, which calls are on it, and which of its blockers are locks
+     * of it. With them, {@link KillSetComputation} adds a second kill set for the methods that keep
+     * their receiver unpublished ({@link UnpublishedCopies}). Call before
+     * {@link #recordDuringAnalysis}.
+     */
+    public static void exceptionModel(ExceptionModel model) {
+        exceptionModel = model;
+    }
+
+    /** Whether each method keeps why it blocks: for blockers.txt, and for the exception model's check. */
+    private static boolean keepWhy() {
+        return diagnose || exceptionModel != null;
+    }
+
     /**
      * Measurement only, never sound: the methods whose names (as in kills.txt) start with one of
      * {@code prefixes} call nothing and block nothing in the kill sets; they keep their own writes.
@@ -163,9 +189,11 @@ public final class PointsToExport {
             long start = System.nanoTime();
             Recorded found = new Recorded();
             try {
+                ValueNode self = receiver(method, graph);
                 for (Node n : graph.getNodes()) {
-                    scan(n, method.isConstructor(), found);
+                    scan(n, method.isConstructor(), self, found);
                 }
+                receiverFacts(method, self, found);
                 graphs.put(method, found);
             } catch (RuntimeException e) {
                 // Don't let a scan failure break the analysis: this graph is decoded again after it, and the problem shows there.
@@ -243,7 +271,7 @@ public final class PointsToExport {
         } else {
             start = step("facts", start);
         }
-        KillSetTable table = KillSetComputation.compute(facts, diagnose, harmless);
+        KillSetTable table = KillSetComputation.compute(facts, diagnose, harmless, exceptionModel);
         step("kill sets", start);
         return table;
     }
@@ -273,7 +301,7 @@ public final class PointsToExport {
         Facts f = new Facts(ptm);
         f.analysed = true;
         graph.replay(new Named(f, universe, flows(universe, ptm), compiled));
-        flowFacts(ptm, f);
+        flowFacts(universe, ptm, f);
         return f;
     }
 
@@ -290,17 +318,19 @@ public final class PointsToExport {
         } catch (VirtualMachineError e) {
             throw e;
         } catch (Throwable t) {
-            f.block(diagnose ? "no-graph" : null);
+            f.block(keepWhy() ? "no-graph" : null);
             body = null;
         }
         if (body != null) {
             f.analysed = true;
             Named found = new Named(f, universe, flows(universe, ptm), compiled);
+            ValueNode self = receiver(ptm, body);
             for (Node n : body.getNodes()) {
-                scan(n, ptm.isConstructor(), found);
+                scan(n, ptm.isConstructor(), self, found);
             }
+            receiverFacts(ptm, self, found);
         }
-        flowFacts(ptm, f);
+        flowFacts(universe, ptm, f);
         return f;
     }
 
@@ -326,7 +356,7 @@ public final class PointsToExport {
      * Adds what a method's type flows show beyond its graph: the fields stored, and the resolved call
      * targets (every target the analysis considers possible for a virtual call).
      */
-    private static void flowFacts(PointsToAnalysisMethod ptm, Facts f) {
+    private static void flowFacts(AnalysisUniverse universe, PointsToAnalysisMethod ptm, Facts f) {
         MethodFlowsGraph graph = ptm.getTypeFlow().getMethodFlowsGraph();
         for (TypeFlow<?> flow : graph.flows()) {
             if (flow instanceof StoreFieldTypeFlow store) {
@@ -335,6 +365,18 @@ public final class PointsToExport {
         }
         for (InvokeTypeFlow invoke : graph.getInvokes()) {
             f.callees.addAll(invoke.getOriginalCallees());
+            if (f.thisKeys != null) {
+                // Exception model: an invoke whose position only calls on the receiver has callees
+                // on it; any other (also a position shared with another call, or one no call of the
+                // graph matched) has callees on other objects. A callee may be in both.
+                FlowKey key = new FlowKey(invoke.getBci(), analysisMethod(universe, invoke.getTargetMethod()));
+                if (f.thisKeys.contains(key)) {
+                    f.thisCallees.addAll(invoke.getOriginalCallees());
+                }
+                if (!f.thisKeys.contains(key) || f.otherKeys.contains(key)) {
+                    f.otherCallees.addAll(invoke.getOriginalCallees());
+                }
+            }
         }
     }
 
@@ -394,7 +436,7 @@ public final class PointsToExport {
      * synchronization, and the locations any other memory node kills (as Graal declares them). The
      * node is not looked up here; {@code found} does that, now or after the analysis.
      */
-    private static void scan(Node n, boolean constructor, Scanned found) {
+    private static void scan(Node n, boolean constructor, ValueNode self, Scanned found) {
         if (n instanceof AccessFieldNode access) {
             found.field(access.field(), access instanceof LoadFieldNode, access.ordersMemoryAccesses());
         } else if (n instanceof AccessIndexedNode access) {
@@ -414,18 +456,70 @@ public final class PointsToExport {
             // read.
             found.allocates();
         } else if (n instanceof Invoke invoke) {
-            found.call(flowBci(invoke), invoke.getTargetMethod());
+            found.call(flowBci(invoke), invoke.getTargetMethod(), self != null && invoke.callTarget() instanceof MethodCallTargetNode target && target.invokeKind().hasReceiver() &&
+                            !target.arguments().isEmpty() && GraphUtil.unproxify(target.arguments().get(0)) == self);
         } else if (n instanceof FinalFieldBarrierNode && constructor) {
             // A constructor's final-field barrier orders the stores before its object is published;
             // a call's kill set doesn't need it.
+        } else if (self != null && n instanceof AccessMonitorNode monitor && GraphUtil.unproxify(monitor.object()) == self) {
+            // Exception model: a lock of the receiver, which is no acquire or release while no
+            // other thread can see the receiver.
+            found.synchronizesOnThis(blockerKind(n));
         } else if ((MemoryKill.isMemoryKill(n) || n instanceof MemoryAccess) && !isBookkeeping(n)) {
             effects(n, found);
         }
     }
 
-    /** Measurement only: what kind of node blocks, for blockers.txt; null when nothing is kept. */
+    /** Exception model: the receiver of a method's graph, or null (the model is off, a static method, or an unused receiver). */
+    private static ValueNode receiver(AnalysisMethod method, StructuredGraph graph) {
+        if (exceptionModel == null || method.isStatic()) {
+            return null;
+        }
+        ParameterNode receiver = graph.getParameter(0);
+        return receiver != null && receiver.isAlive() ? receiver : null;
+    }
+
+    /**
+     * Exception model: reports each use that may let the receiver escape the method
+     * ({@link ObjectUses}). Returning it is allowed, a call on it too: the caller follows what the
+     * call returns, and the callee is checked with its own facts.
+     */
+    private static void receiverFacts(AnalysisMethod method, ValueNode self, Scanned found) {
+        if (self == null) {
+            return;
+        }
+        Set<String> kinds = new TreeSet<>();
+        ObjectUses.walk(self, type -> ObjectUses.mayBeReceiver(method.getDeclaringClass(), type), new ObjectUses.Visitor() {
+            @Override
+            public boolean callOn(MethodCallTargetNode target) {
+                return true;
+            }
+
+            @Override
+            public void escape(Node use, ValueNode alias) {
+                if (!(use instanceof ReturnNode)) {
+                    kinds.add(escapeKind(use));
+                }
+            }
+        });
+        kinds.forEach(found::receiverEscapes);
+    }
+
+    /** What kind of use lets an object escape, for the exception model's reasons: {@code call <target>}, a node kind and a field, or a node kind. */
+    static String escapeKind(Node use) {
+        if (use instanceof CallTargetNode target && target.targetMethod() != null) {
+            return "call " + target.targetMethod().format("%H.%n(%p)");
+        }
+        String kind = simpleClassName(use);
+        if (use instanceof AccessFieldNode access) {
+            return kind + " " + access.field().format("%H.%n");
+        }
+        return kind;
+    }
+
+    /** What kind of node blocks, for blockers.txt and the exception model's check; null when nothing is kept. */
     private static String blockerKind(Node n) {
-        if (!diagnose) {
+        if (!keepWhy()) {
             return null;
         }
         return n instanceof ForeignCall call ? simpleClassName(n) + " " + call.getDescriptor().getName() : simpleClassName(n);
@@ -441,8 +535,17 @@ public final class PointsToExport {
 
         void allocates();
 
-        /** A call, by its outermost call site in the flows ({@link #flowBci}) and its target. */
-        void call(int flowBci, ResolvedJavaMethod target);
+        /**
+         * A call, by its outermost call site in the flows ({@link #flowBci}) and its target;
+         * {@code onThis} if its receiver is the method's own (exception model only).
+         */
+        void call(int flowBci, ResolvedJavaMethod target, boolean onThis);
+
+        /** Exception model: a lock or unlock of the method's own receiver; {@code what} as for {@link #synchronizes}. */
+        void synchronizesOnThis(String what);
+
+        /** Exception model: the receiver may escape the method; {@code why} names a kind of use that lets it (once per kind). */
+        void receiverEscapes(String why);
 
         /** A node that acquires, releases, or both; {@code what} names its kind for blockers.txt, or is null. */
         void synchronizes(String what);
@@ -474,7 +577,7 @@ public final class PointsToExport {
             }
             if (ordered) {
                 // A volatile read is an acquire, a volatile write a release.
-                f.block(diagnose ? "volatile " + field.format("%H.%n") : null);
+                f.block(keepWhy() ? "volatile " + field.format("%H.%n") : null);
             }
         }
 
@@ -484,7 +587,7 @@ public final class PointsToExport {
                 f.writes.add(analysisField);
             } else {
                 UNKNOWN_FIELDS.incrementAndGet();
-                f.block(diagnose ? "unknown-field " + field.format("%H.%n") : null);
+                f.block(keepWhy() ? "unknown-field " + field.format("%H.%n") : null);
             }
         }
 
@@ -501,15 +604,33 @@ public final class PointsToExport {
         }
 
         @Override
-        public void call(int flowBci, ResolvedJavaMethod target) {
+        public void call(int flowBci, ResolvedJavaMethod target, boolean onThis) {
+            FlowKey key = new FlowKey(flowBci, analysisMethod(universe, target));
+            if (f.thisKeys != null) {
+                (onThis ? f.thisKeys : f.otherKeys).add(key);
+            }
             // No flow, a disabled flow, or no callees: the analysis found no target.
-            List<InvokeTypeFlow> found = flows.get(new FlowKey(flowBci, analysisMethod(universe, target)));
+            List<InvokeTypeFlow> found = flows.get(key);
             boolean noTarget = found == null || found.stream().noneMatch(InvokeTypeFlow::isFlowEnabled) || found.stream().allMatch(flow -> flow.getOriginalCallees().isEmpty());
             // In compiled code a call whose flow the analysis has but never enabled or resolved can't
             // execute; a call with no flow at all is a call into code the analysis can't see.
             if (noTarget && !(compiled && found != null)) {
-                f.block(diagnose ? "unresolved " + (target == null ? "<indirect>" : target.format("%H.%n(%p)")) : null);
+                f.block(keepWhy() ? "unresolved " + (target == null ? "<indirect>" : target.format("%H.%n(%p)")) : null);
             }
+        }
+
+        @Override
+        public void synchronizesOnThis(String what) {
+            f.blockOnThis(what == null ? null : "sync-this " + what);
+        }
+
+        @Override
+        public void receiverEscapes(String why) {
+            f.thisEscapes = true;
+            if (f.escapes == null) {
+                f.escapes = new TreeSet<>();
+            }
+            f.escapes.add(why);
         }
 
         @Override
@@ -581,8 +702,18 @@ public final class PointsToExport {
         }
 
         @Override
-        public void call(int flowBci, ResolvedJavaMethod target) {
-            found.add(to -> to.call(flowBci, target));
+        public void call(int flowBci, ResolvedJavaMethod target, boolean onThis) {
+            found.add(to -> to.call(flowBci, target, onThis));
+        }
+
+        @Override
+        public void synchronizesOnThis(String what) {
+            found.add(to -> to.synchronizesOnThis(what));
+        }
+
+        @Override
+        public void receiverEscapes(String why) {
+            found.add(to -> to.receiverEscapes(why));
         }
 
         @Override
@@ -627,12 +758,39 @@ public final class PointsToExport {
         /** Every target the analysis considers possible for its calls. */
         final Set<AnalysisMethod> callees = new HashSet<>();
 
+        /** Exception model: whether it blocks for a reason other than a lock of its own receiver. */
+        boolean otherBlocks;
+        /** Exception model: whether its receiver may escape it ({@link ObjectUses}), and the kinds of use that let it. */
+        boolean thisEscapes;
+        Set<String> escapes;
+        /** Exception model: the targets of its calls on its own receiver, and of its other calls (a target may be in both). */
+        final Set<AnalysisMethod> thisCallees;
+        final Set<AnalysisMethod> otherCallees;
+        /** Exception model, while the facts are collected: the flow positions of its calls on its receiver, and of the others. */
+        final Set<FlowKey> thisKeys;
+        final Set<FlowKey> otherKeys;
+
         Facts(AnalysisMethod method) {
             this.method = method;
+            boolean model = exceptionModel != null && !method.isStatic();
+            this.thisCallees = model ? new HashSet<>() : Set.of();
+            this.otherCallees = model ? new HashSet<>() : Set.of();
+            this.thisKeys = model ? new HashSet<>() : null;
+            this.otherKeys = model ? new HashSet<>() : null;
         }
 
         /** Something in it forces a call to it to kill everything; {@code why} is kept for blockers.txt unless null. */
         void block(String why) {
+            otherBlocks = true;
+            because(why);
+        }
+
+        /** Exception model: a lock or unlock of its own receiver, which blocks only while another thread may see the receiver. */
+        void blockOnThis(String why) {
+            because(why);
+        }
+
+        private void because(String why) {
             blocks = true;
             if (why != null) {
                 if (blockers == null) {

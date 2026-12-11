@@ -4,6 +4,8 @@
 #
 #   graal      the side-effect analysis on, but no call narrowed: every call kills any() (Graal as it is)
 #   graal-ipo  every call narrowed to its kill set: the fields and array kinds its callees may write
+#   graal-ipo-exc  graal-ipo with the exception model: calls on an object no other thread can see yet
+#              (constructor calls, calls on a new exception) get second kill sets (IMAGES=... to build it)
 #
 #   ./run.sh forwarding/AcrossCall.java   # one example (a file, or the class name forwarding.AcrossCall)
 #   ./run.sh show forwarding.AcrossCall   # only show an example built before (instant)
@@ -55,7 +57,9 @@ options_of() {
         graal)     echo "${analysis[@]}" -H:-SideEffectAnalysisNarrowCalls ;;
         graal-ipo) echo "${analysis[@]}" -H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build \
                         -H:+SideEffectAnalysisWriteKillSets ${LIE:+-H:SideEffectAnalysisClaimWritesNothing=$LIE} ;;
-        *)         echo "error: unknown image $image (stock, graal, graal-ipo)" >&2; exit 2 ;;
+        graal-ipo-exc) echo "${analysis[@]}" -H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build \
+                        -H:+SideEffectAnalysisWriteKillSets -H:+SideEffectAnalysisExceptionModel ;;
+        *)         echo "error: unknown image $image (stock, graal, graal-ipo, graal-ipo-exc)" >&2; exit 2 ;;
     esac
 }
 
@@ -124,6 +128,16 @@ show() {
         printf "  %-70s %s\n", $1, ($2 == "" ? "nothing" : $2) }' "$out/graal-ipo/kills.txt"
     bold "Loads, stores and calls left, graal against graal-ipo"
     "$PYTHON" "$COUNTS" "$out/graal/counts.txt" "$out/graal-ipo/counts.txt"
+    if [[ -f $out/graal-ipo-exc/counts.txt ]]; then
+        bold "graal-ipo-exc: with the exception model (prints $(head -1 "$out/graal-ipo-exc/output.txt"))"
+        methods_of "$example" "$out/graal-ipo-exc/counts.txt"
+        bold "graal-ipo-exc: the example's kill sets, and the second ones ([unpublished]) of the constructors it calls"
+        awk -F'\t' -v class="$example" 'index($1, class ".") == 1 || index($1, class "$") == 1 || ($1 ~ /<init>.*\[unpublished\]/ && $1 ~ /^java\.lang\.(Throwable|Exception|RuntimeException|IllegalStateException)\./) {
+            printf "  %-70s %s\n", $1, ($2 == "" ? "nothing" : $2) }' "$out/graal-ipo-exc/kills.txt"
+        grep '^# exception model' "$out/graal-ipo-exc/timings.txt" | sed 's/^# /  /'
+        bold "Loads, stores and calls left, graal-ipo against graal-ipo-exc"
+        "$PYTHON" "$COUNTS" "$out/graal-ipo/counts.txt" "$out/graal-ipo-exc/counts.txt"
+    fi
 }
 
 for file in "$GRAALVM/bin/java" "$COUNTS"; do

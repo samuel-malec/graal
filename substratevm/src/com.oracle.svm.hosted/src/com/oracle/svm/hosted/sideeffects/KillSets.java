@@ -157,11 +157,43 @@ final class KillSets {
      * anything.
      */
     LocationIdentity[] killsOf(MethodCallTargetNode target) {
+        return killsOf(target, false);
+    }
+
+    /**
+     * Exception model: what a call may write when no other thread can see its receiver yet, the
+     * union of the second kill sets of all its possible targets ({@link KillSetTable#unpublishedWrites}),
+     * or null for anything (also when one of them has none).
+     */
+    LocationIdentity[] unpublishedKillsOf(MethodCallTargetNode target) {
+        return killsOf(target, true);
+    }
+
+    /** Exception model: whether every possible target of a call keeps its receiver unpublished (has a second kill set). */
+    boolean keepsReceiverUnpublished(MethodCallTargetNode target) {
+        HostedMethod[] callees = callees(target);
+        if (table == null || callees.length == 0) {
+            return false;
+        }
+        for (HostedMethod callee : callees) {
+            if (!table.keepsReceiverUnpublished(callee.getWrapped())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** A call's possible targets: the target of a direct call, the implementations of an indirect one. */
+    private static HostedMethod[] callees(MethodCallTargetNode target) {
+        HostedMethod method = (HostedMethod) target.targetMethod();
+        return target.invokeKind().isDirect() ? new HostedMethod[]{method} : method.getImplementations();
+    }
+
+    private LocationIdentity[] killsOf(MethodCallTargetNode target, boolean unpublished) {
         if (writeNothing) {
             return new LocationIdentity[0];
         }
-        HostedMethod method = (HostedMethod) target.targetMethod();
-        HostedMethod[] callees = target.invokeKind().isDirect() ? new HostedMethod[]{method} : method.getImplementations();
+        HostedMethod[] callees = callees(target);
         if (callees.length == 0) {
             return null;
         }
@@ -171,7 +203,7 @@ final class KillSets {
             if (claimedNothing.contains(analysed)) {
                 continue;
             }
-            Object[] writes = table == null ? null : table.writes(analysed);
+            Object[] writes = table == null ? null : unpublished ? table.unpublishedWrites(analysed) : table.writes(analysed);
             if (writes == null) {
                 return null;
             }

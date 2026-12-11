@@ -63,9 +63,10 @@ final class KillSetComputation {
      * callees, for blockers.txt (measurement only; the kill sets are the same). {@code harmless}:
      * measurement only and never sound, the methods whose names (as in kills.txt) start with one of
      * these prefixes call nothing and block nothing; they keep their own writes. Empty for real kill
-     * sets.
+     * sets. {@code model}: the exception model, which adds a second kill set for the methods that keep
+     * their receiver unpublished ({@link UnpublishedCopies}); null when it is off.
      */
-    static KillSetTable compute(List<PointsToExport.Facts> all, boolean diagnose, List<String> harmless) {
+    static KillSetTable compute(List<PointsToExport.Facts> all, boolean diagnose, List<String> harmless, ExceptionModel model) {
         PointsToExport.Facts[] known = all.stream().filter(f -> f.analysed || !f.callees.isEmpty()).toArray(PointsToExport.Facts[]::new);
         int n = known.length;
         AnalysisMethod[] methods = new AnalysisMethod[n];
@@ -131,7 +132,6 @@ final class KillSetComputation {
             writes[m] = own;
         }
 
-        boolean[] any = reaching(callees, blocked);
         String[][] blockers = null;
         if (diagnose) {
             blockers = new String[n][];
@@ -140,9 +140,22 @@ final class KillSetComputation {
                 blockers[m] = why == null ? new String[0] : why.toArray(new String[0]);
             }
         }
+        AnalysisMethod[] nodes = methods;
+        int[] copyOf = null;
+        if (model != null) {
+            // Before the steps below, which then run on the graph with the copies.
+            UnpublishedCopies.Graph withCopies = UnpublishedCopies.add(known, methods, method, callees, blocked, writes, blockers, model, model.detail);
+            nodes = withCopies.methods();
+            callees = withCopies.callees();
+            blocked = withCopies.blocked();
+            writes = withCopies.writes();
+            blockers = withCopies.blockers();
+            copyOf = withCopies.copyOf();
+        }
+        boolean[] any = reaching(callees, blocked);
         closeOverCallees(callees, any, writes);
         PointsToExport.harmlessLeaves = leaves;
-        return new KillSetTable(methods, method, any, writes, sorted, sortedNames, blockers, diagnose ? callees : null);
+        return new KillSetTable(nodes, n, method, copyOf, any, writes, sorted, sortedNames, blockers, diagnose ? callees : null);
     }
 
     /** Whether a method's name, as in kills.txt, starts with one of the what-if's prefixes. */

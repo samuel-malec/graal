@@ -47,7 +47,12 @@ import jdk.vm.ci.meta.JavaKind;
  * allocates, or a location of the VM. Safe to read from several threads.
  */
 public final class KillSetTable {
+    /** The methods with facts, then, with the exception model, the methods with a second kill set again ({@link #copyOf}). */
     private final AnalysisMethod[] methods;
+    /** How many methods have facts: the nodes before the second kill sets. */
+    private final int normal;
+    /** Exception model: per method with facts, the node of its second kill set, or -1; null when the model is off. */
+    private final int[] copyOf;
     private final Map<AnalysisMethod, Integer> index;
     private final boolean[] any;
     private final BitSet[] written;
@@ -61,8 +66,11 @@ public final class KillSetTable {
     /** Measurement only: per method, the indices of its callees with facts; null unless diagnosed. */
     private final int[][] callees;
 
-    KillSetTable(AnalysisMethod[] methods, Map<AnalysisMethod, Integer> index, boolean[] any, BitSet[] written, Object[] locations, String[] names, String[][] blockers, int[][] callees) {
+    KillSetTable(AnalysisMethod[] methods, int normal, Map<AnalysisMethod, Integer> index, int[] copyOf, boolean[] any, BitSet[] written, Object[] locations, String[] names,
+                    String[][] blockers, int[][] callees) {
         this.methods = methods;
+        this.normal = normal;
+        this.copyOf = copyOf;
         this.index = index;
         this.any = any;
         this.written = written;
@@ -75,7 +83,17 @@ public final class KillSetTable {
 
     /** The number of methods with facts. */
     public int size() {
-        return methods.length;
+        return normal;
+    }
+
+    /** Exception model: the number of methods with a second kill set, for calls on an object no other thread can see yet. */
+    public int unpublishedCopies() {
+        return methods.length - normal;
+    }
+
+    /** A node's name: as in {@code kills.txt}, with {@code [unpublished]} for a second kill set. */
+    private String nodeName(int m) {
+        return m < normal ? StableNames.methodKey(methods[m]) : StableNames.methodKey(methods[m]) + " [unpublished]";
     }
 
     /** A method's index in {@link #blockerLines}, or -1 if it has no facts. */
@@ -90,7 +108,8 @@ public final class KillSetTable {
     }
 
     /**
-     * Measurement only: {@code blockers.txt}, one line per method with facts, in index order: the
+     * Measurement only: {@code blockers.txt}, one line per method with facts, in index order (then, with
+     * the exception model, one per second kill set, named with {@code [unpublished]}): the
      * index, the name as in {@code kills.txt}, {@code any} or the number of locations it writes,
      * why it blocks ({@code " | "}-separated, each a kind and a detail; {@code -} if it doesn't),
      * and the indices of its callees with facts (comma-separated; {@code -} if none). Enough to work
@@ -101,7 +120,7 @@ public final class KillSetTable {
         List<String> lines = new ArrayList<>(methods.length + 1);
         lines.add("# index\tname\tany or the number of locations written\tblockers\tcallees with facts");
         for (int m = 0; m < methods.length; m++) {
-            StringBuilder line = new StringBuilder().append(m).append('\t').append(StableNames.methodKey(methods[m])).append('\t');
+            StringBuilder line = new StringBuilder().append(m).append('\t').append(nodeName(m)).append('\t');
             line.append(any[m] ? "any" : Integer.toString(written[m].cardinality())).append('\t');
             line.append(blockers[m].length == 0 ? "-" : String.join(" | ", blockers[m])).append('\t');
             if (callees[m].length == 0) {
@@ -122,7 +141,26 @@ public final class KillSetTable {
      */
     public Object[] writes(AnalysisMethod method) {
         Integer m = index.get(method);
-        if (m == null || any[m]) {
+        return m == null ? null : writesAt(m);
+    }
+
+    /**
+     * Exception model: what a call to {@code method} may write when no other thread can see its
+     * receiver yet, as {@link #writes}; null for anything, also when it has no second kill set.
+     */
+    public Object[] unpublishedWrites(AnalysisMethod method) {
+        Integer m = index.get(method);
+        return m == null || copyOf == null || copyOf[m] < 0 ? null : writesAt(copyOf[m]);
+    }
+
+    /** Exception model: whether {@code method} has a second kill set, {@code any} or not: whether it keeps its receiver unpublished. */
+    public boolean keepsReceiverUnpublished(AnalysisMethod method) {
+        Integer m = index.get(method);
+        return m != null && copyOf != null && copyOf[m] >= 0;
+    }
+
+    private Object[] writesAt(int m) {
+        if (any[m]) {
             return null;
         }
         Object[] found = writes.get(m);
@@ -146,12 +184,13 @@ public final class KillSetTable {
      * {@code kills.txt}: one line per method name, sorted, with the name, a tab, then {@code any} or
      * the names of what it writes, comma-separated and sorted. Methods that share a name (hidden
      * classes with the same code) share a line: {@code any} if one of them is, else the union of
-     * their sets. Call {@link PointsToExport#nameMethods} first.
+     * their sets. With the exception model, each second kill set has a line of its own, the name
+     * followed by {@code [unpublished]}. Call {@link PointsToExport#nameMethods} first.
      */
     public KillsText lines() {
         TreeMap<String, List<Integer>> byName = new TreeMap<>();
         for (int m = 0; m < methods.length; m++) {
-            byName.computeIfAbsent(StableNames.methodKey(methods[m]), k -> new ArrayList<>()).add(m);
+            byName.computeIfAbsent(nodeName(m), k -> new ArrayList<>()).add(m);
         }
         List<String> lines = new ArrayList<>(byName.size());
         int sharedNames = 0;

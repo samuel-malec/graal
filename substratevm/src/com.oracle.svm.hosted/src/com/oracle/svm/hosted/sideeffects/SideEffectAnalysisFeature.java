@@ -35,12 +35,18 @@ import java.util.List;
 import java.util.ListIterator;
 
 import com.oracle.graal.pointsto.PointsToAnalysis;
+import com.oracle.graal.pointsto.export.ExceptionModel;
 import com.oracle.graal.pointsto.export.KillSetTable;
 import com.oracle.graal.pointsto.export.PointsToExport;
 import com.oracle.graal.pointsto.meta.AnalysisMethod;
 import com.oracle.graal.pointsto.meta.AnalysisUniverse;
+import com.oracle.svm.core.code.RuntimeCodeInstallation;
+import com.oracle.svm.core.deopt.DeoptimizationSupport;
 import com.oracle.svm.core.feature.InternalFeature;
+import com.oracle.svm.core.graal.RuntimeCompilation;
 import com.oracle.svm.core.graal.phases.RemoveUnwindPhase;
+import com.oracle.svm.core.interpreter.InterpreterSupport;
+import com.oracle.svm.core.jfr.HasJfrSupport;
 import com.oracle.svm.core.util.UserError;
 import com.oracle.svm.hosted.FeatureImpl;
 import com.oracle.svm.shared.feature.AutomaticallyRegisteredFeature;
@@ -74,7 +80,10 @@ import jdk.graal.compiler.phases.util.Providers;
  * time is measured); {@code timings.txt} records what each step cost ({@link StepTimes}).</li>
  * </ol>
  * Every acquire and release (a lock, a volatile access, a fence, an atomic update) may order this
- * thread with another, so a method that has one, or calls one that has, writes {@code any}.
+ * thread with another, so a method that has one, or calls one that has, writes {@code any}. With
+ * {@code -H:+SideEffectAnalysisExceptionModel}, a lock of an object no other thread can see yet
+ * doesn't count, which makes creating an exception narrower than {@code any}: see
+ * {@link ExceptionModel}.
  * <p>
  * With {@code -H:Dump=:1}, the graph is dumped right after the calls are narrowed ("After applying
  * the side-effect analysis").
@@ -163,6 +172,17 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                         "The image may be wrong and must not be run; only its counts are read. Needs narrowed calls with KillSets=build.", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<String> SideEffectAnalysisWhatIfHarmless = new HostedOptionKey<>("");
+
+        @Option(help = "Exception model: a call on an object no other thread can see yet (a constructor call, or a call on an object just allocated and not yet " +
+                        "passed anywhere) gets a second kill set, in which locks of that object don't block, and Throwable.fillInStackTrace(int) is read with " +
+                        "what is known of its stack walk. Needs narrowed calls with KillSets=build. Refused with JFR, deoptimization, runtime compilation or the interpreter.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<Boolean> SideEffectAnalysisExceptionModel = new HostedOptionKey<>(false);
+
+        @Option(help = "Exception model: also assume that a virtual thread's carrier is fixed while it fills in a stack trace, so the walk's volatile read of " +
+                        "VirtualThread.carrierThread doesn't block. An assumption, not shown to hold. Needs -H:+SideEffectAnalysisExceptionModel.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<Boolean> SideEffectAnalysisAssumeVirtualThreadMount = new HostedOptionKey<>(false);
     }
 
     private final Path out = Path.of(Options.SideEffectAnalysisOutput.getValue());
@@ -176,9 +196,15 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     private final List<String> only = prefixes(Options.SideEffectAnalysisOnlyMethods.getValue());
     private final List<String> skip = prefixes(Options.SideEffectAnalysisSkipMethods.getValue());
     private final List<String> harmless = prefixes(Options.SideEffectAnalysisWhatIfHarmless.getValue());
+    private final boolean exceptionModel = Options.SideEffectAnalysisExceptionModel.getValue();
+    private final boolean assumeMount = Options.SideEffectAnalysisAssumeVirtualThreadMount.getValue();
     private final String label = !Options.SideEffectAnalysisLabel.getValue().isEmpty() ? Options.SideEffectAnalysisLabel.getValue()
                     : !narrow ? "graal" : killSetsBy.equals("none") ? "graal-ipo-bound" : !harmless.isEmpty() ? "graal-ipo-whatif"
-                                    : overwrittenStores ? "graal-ipo-dse" : "graal-ipo";
+                                    : exceptionModel ? "graal-ipo-exc" : overwrittenStores ? "graal-ipo-dse" : "graal-ipo";
+    /** The exception model's rules and results; null when it is off. */
+    private final ExceptionModel model = exceptionModel ? exceptionModelRules(assumeMount) : null;
+    /** Exception model: the calls given second kill sets; null when it is off. */
+    private final ApplySideEffectAnalysisPhase.UnpublishedCalls unpublishedCalls = exceptionModel ? new ApplySideEffectAnalysisPhase.UnpublishedCalls() : null;
 
     private final StepTimes times = new StepTimes();
     private final KillSets killSets = new KillSets(program, Options.SideEffectAnalysisKillVMState.getValue(), Options.SideEffectAnalysisKillPlatformFields.getValue());
@@ -206,11 +232,101 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         if (!harmless.isEmpty() && !(narrow && killSetsBy.equals("build"))) {
             throw UserError.abort("-H:SideEffectAnalysisWhatIfHarmless needs narrowed calls with -H:SideEffectAnalysisKillSets=build");
         }
+        if (assumeMount && !exceptionModel) {
+            throw UserError.abort("-H:+SideEffectAnalysisAssumeVirtualThreadMount needs -H:+SideEffectAnalysisExceptionModel");
+        }
+        if (exceptionModel) {
+            checkExceptionModel();
+        }
         PointsToExport.diagnoseBlockers(diagnose);
         PointsToExport.whatIfHarmless(harmless);
+        PointsToExport.exceptionModel(model);
+        if (model != null) {
+            model.listEveryCandidate(diagnose);
+        }
         if (narrow && killSetsBy.equals("build") && ((FeatureImpl.BeforeAnalysisAccessImpl) access).getBigBang() instanceof PointsToAnalysis bb) {
             PointsToExport.recordDuringAnalysis(bb);
         }
+    }
+
+    /**
+     * Fails the build if the exception model's conditions don't hold. JFR: the monitor code may emit
+     * events, which the call graph doesn't show. Deoptimization, runtime compilation, runtime code
+     * installation, the interpreter: the stack walk then meets frames the model doesn't know, and
+     * an object may be seen from a frame state.
+     */
+    private void checkExceptionModel() {
+        if (!(narrow && killSetsBy.equals("build"))) {
+            throw UserError.abort("-H:+SideEffectAnalysisExceptionModel needs narrowed calls with -H:SideEffectAnalysisKillSets=build");
+        }
+        if (!harmless.isEmpty()) {
+            throw UserError.abort("-H:+SideEffectAnalysisExceptionModel and -H:SideEffectAnalysisWhatIfHarmless don't go together");
+        }
+        List<String> present = new ArrayList<>();
+        if (HasJfrSupport.get()) {
+            present.add("JFR");
+        }
+        if (DeoptimizationSupport.enabled()) {
+            present.add("deoptimization");
+        }
+        if (RuntimeCompilation.isEnabled()) {
+            present.add("runtime compilation");
+        }
+        if (RuntimeCodeInstallation.isEnabled()) {
+            present.add("runtime code installation");
+        }
+        if (InterpreterSupport.isEnabled()) {
+            present.add("the interpreter");
+        }
+        if (!present.isEmpty()) {
+            throw UserError.abort("-H:+SideEffectAnalysisExceptionModel is not sound with %s in the image", String.join(", ", present));
+        }
+    }
+
+    /**
+     * The exception model's rules for {@code Throwable.fillInStackTrace(int)}'s reach. Each cut or
+     * drop stands for something known about this reach that the call graph can't show:
+     * <ul>
+     * <li>The walk's visitor is the {@code BacktraceVisitor} the root allocates: the class is final,
+     * and {@code StackFrameVisitor}'s methods that take a frame are final and call the visitor's
+     * own.</li>
+     * <li>A {@code Throwable} has a monitor slot of its own (every instantiated type has one in a
+     * closed world), so the monitor code never takes the map for objects without one.</li>
+     * <li>The concatenation of the walk's error message has only {@code String}s.</li>
+     * <li>The fatal-error paths never return, so what they do is never seen by the caller.</li>
+     * </ul>
+     * The root's receiver may leave the root only for the monitor code's {@code isLockedByAnyThread}.
+     * The reach may then block only in the monitor code (the monitor's state, and installing a new
+     * monitor into the exception's slot, which no other thread can see) and in reading whether this
+     * thread crashed, a thread-local only this thread writes. With {@code assumeMount}, also when a
+     * virtual thread reads its carrier.
+     */
+    private static ExceptionModel exceptionModelRules(boolean assumeMount) {
+        String stack = "com.oracle.svm.core.stack.";
+        String monitors = "com.oracle.svm.core.monitor.";
+        String backtrace = "com.oracle.svm.core.jdk.BacktraceVisitor.";
+        List<ExceptionModel.Cut> cuts = List.of(
+                        new ExceptionModel.Cut(stack + "JavaStackWalker.visitRegularFrame", List.of(stack + "StackFrameVisitor.visitRegularFrame")),
+                        new ExceptionModel.Cut(stack + "JavaStackWalker.visitDeoptimizedFrame", List.of(stack + "StackFrameVisitor.visitDeoptimizedFrame")),
+                        new ExceptionModel.Cut(stack + "JavaStackWalker.visitUnknownFrame", List.of(stack + "StackFrameVisitor.unknownFrame")),
+                        new ExceptionModel.Cut(stack + "StackFrameVisitor.", List.of(backtrace, stack + "JavaStackWalker.fatalErrorUnknownFrameEncountered")),
+                        new ExceptionModel.Cut(stack + "JavaStackFrameVisitor.dispatch", List.of(backtrace, stack + "JavaStackFrameVisitor.")),
+                        new ExceptionModel.Cut("com.oracle.svm.core.sboutlining.concat.SubstrateStringConcatHelper.stringOf", List.of("java.lang.String.")),
+                        new ExceptionModel.Cut(monitors + "MultiThreadedMonitorSupport.getOrCreateMonitor(Ljava/lang/Object;ZLcom",
+                                        List.of(monitors + "MultiThreadedMonitorSupport.getOrCreateMonitorFromObject")));
+        List<String> drops = List.of("com.oracle.svm.shared.util.VMError.shouldNotReachHere", "com.oracle.svm.core.jdk.VMErrorSubstitutions",
+                        stack + "JavaStackWalker.fatalErrorUnknownFrameEncountered");
+        List<ExceptionModel.Allowed> allowed = new ArrayList<>(List.of(
+                        new ExceptionModel.Allowed(monitors + "JavaMonitor.isLocked(", "volatile " + monitors + "JavaMonitorQueuedSynchronizer.state"),
+                        new ExceptionModel.Allowed(monitors + "MultiThreadedMonitorSupport.getOrCreateMonitorFromObject(", "sync UnsafeCompareAndSwapNode"),
+                        new ExceptionModel.Allowed("com.oracle.svm.core.thread.VMThreads$SafepointBehavior.isCrashedThread(", "sync LoadVMThreadLocalNode")));
+        if (assumeMount) {
+            allowed.add(new ExceptionModel.Allowed("com.oracle.svm.core.thread.JavaThreads.visitCurrentVirtualThreadStackFrames(", "volatile java.lang.VirtualThread.carrierThread"));
+        }
+        // The root passes its receiver only to the monitor code, which reads the receiver's monitor and
+        // installs a new one into the receiver's own slot.
+        List<String> rootEscapes = List.of("call " + monitors + "MonitorSupport.isLockedByAnyThread(", "call " + monitors + "MultiThreadedMonitorSupport.isLockedByAnyThread(");
+        return new ExceptionModel("java.lang.Throwable.fillInStackTrace(I)", rootEscapes, cuts, drops, allowed);
     }
 
     /** Fails the build on an option value it doesn't know. */
@@ -268,6 +384,14 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
             }
             times.time("blockers.txt (measurement only)", start);
         }
+        if (model != null && (writeKillSets || diagnose)) {
+            try {
+                Files.createDirectories(out);
+                Files.write(out.resolve("exception-model.txt"), model.lines());
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
         if (!lie.isEmpty()) {
             for (AnalysisMethod method : universe.getMethods()) {
                 if (PointsToExport.methodKey(method).equals(lie)) {
@@ -309,7 +433,7 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     /** The phases inserted after the inliners, in order: narrowing calls, then overwritten stores. */
     private List<Phase> highTierPhases() {
         List<Phase> phases = new ArrayList<>();
-        phases.add(new ApplySideEffectAnalysisPhase(times, killSets, program, only, skip, counts, anyCalls));
+        phases.add(new ApplySideEffectAnalysisPhase(times, killSets, program, only, skip, counts, anyCalls, unpublishedCalls));
         if (overwrittenStores) {
             phases.add(new EliminateOverwrittenStoresPhase(times, program, counts));
         }
@@ -358,6 +482,12 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
         if (!harmless.isEmpty()) {
             timings.append(String.format("# what-if, not sound, the image must not be run: %d methods taken as harmless leaves (%s)%n", PointsToExport.harmlessLeaves(),
                             String.join(",", harmless)));
+        }
+        if (model != null) {
+            timings.append("# ").append(model.summary()).append('\n');
+            timings.append("# ").append(unpublishedCalls.summary()).append('\n');
+            timings.append(String.format("# exception model assumes: no native code calls a constructor on an object that exists already (JNI)%s%n",
+                            assumeMount ? "; a virtual thread's carrier is fixed while it fills in a stack trace" : ""));
         }
         return timings;
     }
