@@ -183,6 +183,19 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                         "VirtualThread.carrierThread doesn't block. An assumption, not shown to hold. Needs -H:+SideEffectAnalysisExceptionModel.", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<Boolean> SideEffectAnalysisAssumeVirtualThreadMount = new HostedOptionKey<>(false);
+
+        @Option(help = "Measurement only, never sound: a file of checks taken to pass, one per line: the compiled method (as kills.txt names it), the check's place " +
+                        "(the inlining it came through, innermost first, as method@bci, as checks.txt names it) and its kind (NULL_POINTER, OUT_OF_BOUNDS, CLASS_CAST, ...), " +
+                        "tab-separated. Right after the inliners each named check goes, with its exception path. The image is wrong wherever a named check could fail. " +
+                        "Needs -H:+TrackNodeSourcePosition. A site that folds nothing stops the build.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<String> CheckOracleSites = new HostedOptionKey<>("");
+
+        @Option(help = "Measurement only: write checks.txt, every explicit check (null, bounds, cast, ...) right after the inliners in the compiled methods whose names " +
+                        "(as kills.txt names them) start with one of these comma-separated prefixes, with its place and kind, to name the sites of CheckOracleSites. " +
+                        "Changes no code. Needs -H:+TrackNodeSourcePosition for the places.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<String> CheckOracleList = new HostedOptionKey<>("");
     }
 
     private final Path out = Path.of(Options.SideEffectAnalysisOutput.getValue());
@@ -212,6 +225,9 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     private final CompiledCodeCounts counts = Options.SideEffectAnalysisCountLoads.getValue() ? new CompiledCodeCounts(program) : null;
     /** The calls left any, with narrower views of their callees (measurement only); null unless diagnosed. */
     private final AnyCalls anyCalls = diagnose ? new AnyCalls(killSets) : null;
+    /** The check oracle (measurement only, never sound), folding or listing checks; null when neither is asked for. */
+    private final CheckOraclePhase checkOracle = Options.CheckOracleSites.getValue().isEmpty() && Options.CheckOracleList.getValue().isEmpty() ? null
+                    : new CheckOraclePhase(times, Options.CheckOracleSites.getValue(), prefixes(Options.CheckOracleList.getValue()));
     /** Methods that share a name in kills.txt, for timings.txt; -1 if kills.txt was not written. */
     private int sharedNames = -1;
     private int methodsSharingNames;
@@ -409,13 +425,20 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     @Override
     public void registerGraalPhases(Providers providers, Suites suites, boolean hosted, boolean fallback) {
         if (hosted) {
+            List<Phase> phases = new ArrayList<>();
+            if (checkOracle != null) {
+                // the check oracle first, so that the calls are narrowed in the graph it leaves
+                phases.add(checkOracle);
+            }
             if (narrow) {
+                phases.addAll(highTierPhases());
+            }
+            if (!phases.isEmpty()) {
                 /*
                  * Insert after Native Image's inliners (where RemoveUnwindPhase is), so that calls and stores
                  * inlining brings in are narrowed too. Before the inliners only canonicalization runs, which
                  * no kill set affects.
                  */
-                List<Phase> phases = highTierPhases();
                 ListIterator<BasePhase<? super HighTierContext>> afterInlining = suites.getHighTier().findPhase(RemoveUnwindPhase.class);
                 if (afterInlining != null) {
                     phases.forEach(afterInlining::add);
@@ -454,7 +477,11 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
                 anyCalls.write(out);
                 times.time("any-calls.txt (measurement only)", start);
             }
+            List<String> oracleProblems = checkOracle == null ? List.of() : checkOracle.write(out);
             Files.writeString(out.resolve("timings.txt"), timings());
+            if (!oracleProblems.isEmpty()) {
+                throw UserError.abort("CheckOracleSites: %s (see %s)", String.join("; ", oracleProblems), out.resolve("oracle.txt"));
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -475,6 +502,9 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
             counts.notes().forEach(note -> timings.append("# ").append(note).append('\n'));
         } else {
             timings.append(String.format("# nothing counted (-H:-SideEffectAnalysisCountLoads)%n"));
+        }
+        if (checkOracle != null) {
+            timings.append("# ").append(checkOracle.summary()).append(checkOracle.folds() ? ": the image is wrong wherever a named check could fail" : "").append('\n');
         }
         if (narrow && killSetsBy.equals("none")) {
             timings.append(String.format("# every call kills only the VM's state: an upper bound for counting loads, not sound, the image must not be run%n"));

@@ -33,6 +33,11 @@ fi
 #                     whose time is measured
 #   graal-ipo-bound   every call narrowed to the VM's state only: an upper bound on what kill sets could free, never sound, built
 #                     only to count, so always counted; its images are not run except for run.sh's own output check
+#   graal-ipo-c       graal-ipo with the check oracle (branch c-oracle; measurement only, never sound): the checks named in the
+#                     file SITES taken to pass, their exception paths removed (-H:CheckOracleSites); needs
+#                     -H:+TrackNodeSourcePosition in EXTRA. Not in IMAGES: only built when named
+# CHECK_LIST=<method name prefixes> lists the checks of those methods in checks.txt (-H:CheckOracleList), in any image that loads
+# the analysis; it changes no code.
 # Build times are measured with COUNTS=0, which makes graal plain Native Image and graal-ipo what a user would build; loads
 # with COUNTS=1. Until 3 Dec 2026 the images were stock (now graal with COUNTS=0), graal (graal with COUNTS=1), fields
 # (graal-ipo) and none (graal-ipo-bound), and older results keep those names.
@@ -41,7 +46,7 @@ IMAGES="graal graal-ipo graal-ipo-bound"
 # Checks an image's name; an old name gets its new one.
 check_image() {
     case $1 in
-        graal|graal-ipo|graal-ipo-bound) return 0 ;;
+        graal|graal-ipo|graal-ipo-bound|graal-ipo-c) return 0 ;;
         stock)  echo "error: the image stock is now graal with COUNTS=0" >&2 ;;
         fields) echo "error: the image fields is now graal-ipo" >&2 ;;
         none)   echo "error: the image none is now graal-ipo-bound" >&2 ;;
@@ -63,7 +68,8 @@ image_options() {
     [[ -z $program ]] || IMAGE_OPTIONS+=(-H:SideEffectAnalysisProgram="$program")
     case $image in
         graal)           IMAGE_OPTIONS+=(-H:-SideEffectAnalysisNarrowCalls) ;;
-        graal-ipo)       IMAGE_OPTIONS+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build ${LIE:+"-H:SideEffectAnalysisClaimWritesNothing=$LIE"})
+        graal-ipo|graal-ipo-c)
+                         IMAGE_OPTIONS+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=build ${LIE:+"-H:SideEffectAnalysisClaimWritesNothing=$LIE"})
                          if [[ $counts == 0 ]]; then
                              IMAGE_OPTIONS+=(-H:-SideEffectAnalysisCountLoads)
                          elif [[ ${KILLS_TXT:-1} != 0 ]]; then
@@ -78,4 +84,12 @@ image_options() {
                          [[ ${EXC_VT:-0} == 0 ]] || IMAGE_OPTIONS+=(-H:+SideEffectAnalysisAssumeVirtualThreadMount) ;;
         graal-ipo-bound) IMAGE_OPTIONS+=(-H:+SideEffectAnalysisNarrowCalls -H:SideEffectAnalysisKillSets=none) ;;
     esac
+    if [[ $image == graal-ipo-c ]]; then
+        if [[ -z ${SITES:-} || ! -f ${SITES:-} ]]; then
+            echo "error: graal-ipo-c needs SITES, the file of checks to fold" >&2
+            return 1
+        fi
+        IMAGE_OPTIONS+=(-H:CheckOracleSites="$(realpath "$SITES")" -H:SideEffectAnalysisLabel=graal-ipo-c)
+    fi
+    [[ -z ${CHECK_LIST:-} ]] || IMAGE_OPTIONS+=(-H:CheckOracleList="$CHECK_LIST")
 }
