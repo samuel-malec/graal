@@ -1,0 +1,34 @@
+package concurrency;
+
+/**
+ * `publish` writes a volatile field. A release makes this thread's earlier writes visible
+ * to a thread that later reads the flag, but lets no other thread's write in.
+ */
+public class AcrossRelease {
+
+    static class Counter {
+        int value;
+    }
+
+    static volatile boolean ready;
+
+    static void publish(int n) {
+        if (n > 0) {
+            publish(n - 1);
+        } else {
+            ready = true;
+        }
+    }
+
+    static int demo(Counter counter, int n) {
+        counter.value = 5;
+        publish(n);
+        return counter.value;
+    }
+
+    static int sink;
+
+    public static void main(String[] args) {
+        sink = demo(new Counter(), args.length);
+    }
+}

@@ -1,0 +1,4 @@
+# what the scripts write
+out/
+programs/awfy/classes/
+__pycache__/

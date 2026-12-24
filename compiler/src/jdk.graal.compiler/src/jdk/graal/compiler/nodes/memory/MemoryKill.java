@@ -70,12 +70,19 @@ public interface MemoryKill extends ValueNodeInterface, MemoryKillMarker {
         return false;
     }
 
+    /**
+     * Invokes (and exception handler entries) implement both {@link SingleMemoryKill} and
+     * {@link MultiMemoryKill}. Such a node counts as a multi kill while it kills two or more
+     * locations, and as a single kill otherwise. Code that only handles single kills still works:
+     * {@link SingleMemoryKill#getKilledLocationIdentity()} returns {@link LocationIdentity#any()}
+     * for two or more locations.
+     */
     static boolean isSingleMemoryKill(Node n) {
-        return n instanceof SingleMemoryKill;
+        return n instanceof SingleMemoryKill && !(n instanceof MultiMemoryKill multi && multi.getKilledLocationIdentities().length > 1);
     }
 
     static boolean isMultiMemoryKill(Node n) {
-        return n instanceof MultiMemoryKill;
+        return n instanceof MultiMemoryKill multi && (!(n instanceof SingleMemoryKill) || multi.getKilledLocationIdentities().length > 1);
     }
 
     /**
