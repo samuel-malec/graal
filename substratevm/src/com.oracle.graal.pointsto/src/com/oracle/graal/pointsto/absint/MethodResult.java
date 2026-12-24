@@ -25,8 +25,11 @@
 package com.oracle.graal.pointsto.absint;
 
 import java.util.List;
+import java.util.Map;
 
+import org.graalvm.collections.EconomicMap;
 import org.graalvm.collections.MapCursor;
+import org.graalvm.collections.UnmodifiableEconomicMap;
 
 import jdk.graal.compiler.nodes.FixedNode;
 import jdk.graal.compiler.nodes.IfNode;
@@ -161,6 +164,23 @@ public final class MethodResult<V> {
     /** The values of {@code invoke}'s arguments when it runs, or null if unknown or never run. */
     public List<V> arguments(Invoke invoke) {
         return analysis == null ? null : analysis.arguments().get(invoke.asNode());
+    }
+
+    /**
+     * The facts {@code invoke} passes on its arguments' fields when it runs, keyed by the callee's
+     * parameters ({@link FieldFacts}). Empty if none, if unknown, or if the call never runs.
+     */
+    public Map<FieldFacts.Key, FieldFacts.Fact<V>> argumentFields(Invoke invoke) {
+        if (analysis == null) {
+            return Map.of();
+        }
+        Map<FieldFacts.Key, FieldFacts.Fact<V>> passed = analysis.argumentFields().get(invoke.asNode());
+        return passed == null ? Map.of() : passed;
+    }
+
+    /** The loads a field fact narrowed, with the fact; empty if the analysis gave up. */
+    public UnmodifiableEconomicMap<ValueNode, FieldFacts.Fact<V>> fieldLoads() {
+        return analysis == null ? EconomicMap.emptyMap() : analysis.loadFacts();
     }
 
     /**

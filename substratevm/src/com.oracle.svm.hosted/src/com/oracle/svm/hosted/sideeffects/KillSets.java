@@ -104,6 +104,14 @@ final class KillSets {
         claimedNothing.add(method);
     }
 
+    /**
+     * The kill sets, by analysis method, for other analyses to use; null before {@link #read}, and
+     * for the upper bound of {@link #writeNothing}, which is never sound.
+     */
+    KillSetTable table() {
+        return writeNothing ? null : table;
+    }
+
     /** Number of methods with kill sets, {@code any} included. */
     long methodsWithFacts() {
         return table == null ? 0 : table.size();

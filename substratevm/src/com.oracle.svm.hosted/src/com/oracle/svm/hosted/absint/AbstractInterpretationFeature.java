@@ -24,16 +24,23 @@
  */
 package com.oracle.svm.hosted.absint;
 
+import java.io.IOException;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
@@ -43,15 +50,22 @@ import java.util.function.Supplier;
 import org.graalvm.collections.EconomicMap;
 import org.graalvm.collections.Equivalence;
 import org.graalvm.collections.MapCursor;
+import org.graalvm.collections.UnmodifiableMapCursor;
+import org.graalvm.nativeimage.ImageSingletons;
+import org.graalvm.word.LocationIdentity;
 
+import com.oracle.graal.pointsto.PointsToAnalysis;
 import com.oracle.graal.pointsto.absint.AnalysisLimits;
 import com.oracle.graal.pointsto.absint.FactApplier;
+import com.oracle.graal.pointsto.absint.FieldFacts;
 import com.oracle.graal.pointsto.absint.MethodAnalysis;
 import com.oracle.graal.pointsto.absint.MethodEnvironment;
 import com.oracle.graal.pointsto.absint.MethodResult;
 import com.oracle.graal.pointsto.absint.ProgramAnalysis;
 import com.oracle.graal.pointsto.absint.StampSemantics;
+import com.oracle.graal.pointsto.export.KillSetTable;
 import com.oracle.graal.pointsto.flow.AnalysisParsedGraph;
+import com.oracle.graal.pointsto.meta.AnalysisField;
 import com.oracle.graal.pointsto.meta.AnalysisMethod;
 import com.oracle.svm.common.meta.MethodVariant;
 import com.oracle.svm.core.UninterruptibleAnnotationUtils;
@@ -64,7 +78,9 @@ import com.oracle.svm.core.util.UserError;
 import com.oracle.svm.hosted.FeatureImpl;
 import com.oracle.svm.hosted.analysis.Inflation;
 import com.oracle.svm.hosted.code.SubstrateCompilationDirectives;
+import com.oracle.svm.hosted.meta.HostedField;
 import com.oracle.svm.hosted.meta.HostedMethod;
+import com.oracle.svm.hosted.sideeffects.SideEffectAnalysisFeature;
 import com.oracle.svm.shared.option.AccumulatingLocatableMultiOptionValue;
 import com.oracle.svm.shared.feature.AutomaticallyRegisteredFeature;
 import com.oracle.svm.shared.option.HostedOptionKey;
@@ -79,7 +95,9 @@ import jdk.graal.compiler.nodes.AbstractFixedGuardNode;
 import jdk.graal.compiler.nodes.BinaryOpLogicNode;
 import jdk.graal.compiler.nodes.ConstantNode;
 import jdk.graal.compiler.nodes.EncodedGraph;
+import jdk.graal.compiler.nodes.FieldLocationIdentity;
 import jdk.graal.compiler.nodes.FixedNode;
+import jdk.graal.compiler.nodes.FixedWithNextNode;
 import jdk.graal.compiler.nodes.FrameState;
 import jdk.graal.compiler.nodes.GraphEncoder;
 import jdk.graal.compiler.nodes.IfNode;
@@ -93,12 +111,15 @@ import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.UnaryOpLogicNode;
 import jdk.graal.compiler.nodes.ValueNode;
 import jdk.graal.compiler.nodes.cfg.HIRBlock;
+import jdk.graal.compiler.nodes.extended.BytecodeExceptionNode;
 import jdk.graal.compiler.nodes.extended.ForeignCallNode;
 import jdk.graal.compiler.nodes.java.MethodCallTargetNode;
 import jdk.graal.compiler.options.Option;
 import jdk.graal.compiler.options.OptionStability;
 import jdk.graal.compiler.printer.GraalDebugHandlersFactory;
+import jdk.vm.ci.meta.JavaKind;
 import jdk.vm.ci.meta.JavaMethodProfile;
+import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 import jdk.vm.ci.meta.TriState;
 
@@ -136,6 +157,16 @@ public final class AbstractInterpretationFeature implements InternalFeature {
                         "or apply (ifs found to always go the same way are folded, code found never to run is removed).", //
                         stability = OptionStability.EXPERIMENTAL)//
         public static final HostedOptionKey<String> AbstractInterpretationFacts = new HostedOptionKey<>("report");
+
+        @Option(help = "With AbstractInterpretation, also track what the fields of each method's parameters hold, set by stores and passed from callers, and keep it across " +
+                        "calls that the side-effect analysis' kill sets show don't write those fields (-H:+SideEffectAnalysis -H:SideEffectAnalysisKillSets=build). " +
+                        "Without kill sets, every call forgets them.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<Boolean> AbstractInterpretationFieldFacts = new HostedOptionKey<>(false);
+
+        @Option(help = "With AbstractInterpretation, write every explicit check (null, bounds, cast, division and the others) the analysis across methods finds to always pass to this file.", //
+                        stability = OptionStability.EXPERIMENTAL)//
+        public static final HostedOptionKey<String> AbstractInterpretationChecksFile = new HostedOptionKey<>("");
     }
 
     @Override
@@ -148,7 +179,11 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         FeatureImpl.BeforeCompilationAccessImpl access = (FeatureImpl.BeforeCompilationAccessImpl) a;
         Inflation bb = access.getUniverse().getBigBang();
         long start = System.nanoTime();
-        ImageProgram program = new ImageProgram(bb);
+        KillSetTable killSets = null;
+        if (ImageSingletons.contains(SideEffectAnalysisFeature.class)) {
+            killSets = ImageSingletons.lookup(SideEffectAnalysisFeature.class).killSetTable();
+        }
+        ImageProgram program = new ImageProgram(bb, Options.AbstractInterpretationFieldFacts.getValue(), killSets);
         String facts = Options.AbstractInterpretationFacts.getValue();
         UserError.guarantee(List.of("report", "check", "apply").contains(facts), "-H:AbstractInterpretationFacts must be report, check or apply, not %s", facts);
         Applier applier = facts.equals("report") || program.everythingOpen != null ? null : new Applier(bb, facts.equals("apply"));
@@ -166,6 +201,14 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             return;
         }
         report.print(System.out, analysis, System.nanoTime() - start);
+        if (program.fieldFacts) {
+            System.out.println(program.killSets == null ? "  field facts: on, without kill sets, so every call forgets them"
+                            : "  field facts: on, with the kill sets of " + program.killSets.size() + " methods");
+        }
+        String checksFile = Options.AbstractInterpretationChecksFile.getValue();
+        if (!checksFile.isEmpty()) {
+            report.writeChecks(Path.of(checksFile));
+        }
         if (Options.AbstractInterpretationCheckReuse.getValue()) {
             long checkStart = System.nanoTime();
             ProgramAnalysis<Stamp> again = new ProgramAnalysis<>(program, StampSemantics.INSTANCE, AnalysisLimits.DEFAULT,
@@ -201,9 +244,17 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         /** Why every method is open, or null if that depends on the method. */
         private final String everythingOpen;
         private final Map<AnalysisMethod, Collection<AnalysisMethod>> implementations = new ConcurrentHashMap<>();
+        /** Whether fields of parameters get facts ({@link FieldFacts}). */
+        final boolean fieldFacts;
+        /** What each method may write, from the side-effect analysis; null if it didn't work them out. */
+        final KillSetTable killSets;
+        /** The fields each method may write, as {@link #writes} gives them; empty for "anything". */
+        private final Map<AnalysisMethod, Optional<Set<ResolvedJavaField>>> writes = new ConcurrentHashMap<>();
 
-        ImageProgram(Inflation bb) {
+        ImageProgram(Inflation bb, boolean fieldFacts, KillSetTable killSets) {
             this.bb = bb;
+            this.fieldFacts = fieldFacts;
+            this.killSets = killSets;
             boolean variants = false;
             List<AnalysisMethod> kept = new ArrayList<>();
             for (AnalysisMethod method : bb.getUniverse().getMethods()) {
@@ -301,6 +352,50 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             /* Every implementation of the target that can run: the methods its vtable slot can hold. */
             return implementations.computeIfAbsent(target, t -> t.collectMethodImplementations(false));
         }
+
+        /**
+         * An instance field nothing outside the analyzed code writes: not through {@code Unsafe} or
+         * reflection (which registers fields as unsafe accessed), not through JNI or for the GC
+         * (registered as accessed), and not volatile.
+         */
+        @Override
+        public boolean tracksField(ResolvedJavaField f) {
+            if (!fieldFacts || everythingOpen != null || !(f instanceof AnalysisField field) || !(bb instanceof PointsToAnalysis analysis)) {
+                return false;
+            }
+            return !field.isStatic() && !Modifier.isVolatile(field.getModifiers()) && analysis.isClosed(field) && !field.isUnsafeAccessed() && field.getAccessedReason() == null;
+        }
+
+        @Override
+        public Set<? extends ResolvedJavaField> writes(ResolvedJavaMethod method) {
+            if (killSets == null) {
+                return null;
+            }
+            return writes.computeIfAbsent((AnalysisMethod) method, this::fieldsWritten).orElse(null);
+        }
+
+        /** The fields in a method's kill set; empty for {@code any} or a method without one. */
+        private Optional<Set<ResolvedJavaField>> fieldsWritten(AnalysisMethod method) {
+            Object[] written = killSets.writes(method);
+            if (written == null) {
+                return Optional.empty();
+            }
+            Set<ResolvedJavaField> fields = new HashSet<>();
+            for (Object location : written) {
+                if (location instanceof AnalysisField field) {
+                    fields.add(field);
+                } else if (location instanceof FieldLocationIdentity fieldLocation) {
+                    ResolvedJavaField field = fieldLocation.getField();
+                    fields.add(field instanceof HostedField hosted ? hosted.getWrapped() : field);
+                } else if (location instanceof LocationIdentity identity && identity.isAny()) {
+                    return Optional.empty();
+                } else if (!(location instanceof JavaKind) && !(location instanceof LocationIdentity)) {
+                    /* Array elements (a kind), allocation and the VM's state change no field of the program; anything else might. */
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(Set.copyOf(fields));
+        }
     }
 
     /** Counts what the analysis finds, method by method, and prints it. */
@@ -325,6 +420,13 @@ public final class AbstractInterpretationFeature implements InternalFeature {
         private final List<String> newlyDecidedExamples = Collections.synchronizedList(new ArrayList<>());
         private final List<ResolvedJavaMethod> neverCalled = Collections.synchronizedList(new ArrayList<>());
         private final List<String> failures = Collections.synchronizedList(new ArrayList<>());
+        /** Loads a field fact narrowed, and those of them with an array length. */
+        private final LongAdder fieldLoads = new LongAdder();
+        private final LongAdder fieldLengths = new LongAdder();
+        /** Explicit checks (an if whose failing side throws) found to always pass beyond the stamps, by kind. */
+        private final Map<String, LongAdder> passingChecks = new ConcurrentHashMap<>();
+        /** One line per explicit check found to always pass, for the checks file. */
+        private final List<String> checkLines = Collections.synchronizedList(new ArrayList<>());
 
         private final Applier applier;
 
@@ -383,9 +485,74 @@ public final class AbstractInterpretationFeature implements InternalFeature {
                     count(value, environment.invokeResult(invoke), narrowerIntegerResults, constantResults, narrowerOtherResults);
                 }
             }
+            UnmodifiableMapCursor<ValueNode, FieldFacts.Fact<Stamp>> loads = result.fieldLoads().getEntries();
+            while (loads.advance()) {
+                fieldLoads.increment();
+                if (loads.getValue().length() != null) {
+                    fieldLengths.increment();
+                }
+            }
+            recordChecks(method, graph, result);
             if (applier != null) {
                 /* Last: this changes the graph the result describes. */
                 applier.apply((AnalysisMethod) method, result, environment);
+            }
+        }
+
+        /**
+         * The explicit checks of {@code graph} that always pass: reachable ifs whose side found never
+         * to run throws a bytecode exception (null, bounds, cast, division by zero, ...). Each is
+         * named by where its exception would be thrown, outermost caller last, as in the compiled
+         * code's listings.
+         */
+        private void recordChecks(ResolvedJavaMethod method, StructuredGraph graph, MethodResult<Stamp> result) {
+            for (IfNode ifNode : graph.getNodes(IfNode.TYPE)) {
+                TriState outcome = result.outcome(ifNode);
+                if (!outcome.isKnown() || !result.isReachable(ifNode)) {
+                    continue;
+                }
+                BytecodeExceptionNode exception = exceptionAfter(ifNode.getSuccessor(!outcome.toBoolean()));
+                if (exception == null) {
+                    continue;
+                }
+                boolean byStamps = decidedByStamps(ifNode.condition()).isKnown();
+                String kind = exception.getExceptionKind().name();
+                if (!byStamps) {
+                    passingChecks.computeIfAbsent(kind, k -> new LongAdder()).increment();
+                }
+                checkLines.add(name(method) + "\t" + place(exception.stateAfter()) + "\t" + kind + "\t" + (byStamps ? "stamps" : "analysis"));
+            }
+        }
+
+        /** The bytecode exception thrown right at the start of {@code begin}'s code, if any. */
+        private static BytecodeExceptionNode exceptionAfter(AbstractBeginNode begin) {
+            FixedNode node = begin.next();
+            for (int i = 0; i < 3 && node != null; i++) {
+                if (node instanceof BytecodeExceptionNode exception) {
+                    return exception;
+                }
+                node = node instanceof FixedWithNextNode withNext ? withNext.next() : null;
+            }
+            return null;
+        }
+
+        /** {@code Class.method(Params)@bci}, then the callers it was inlined into, each after a {@code <}. */
+        private static String place(FrameState state) {
+            StringBuilder place = new StringBuilder();
+            for (FrameState frame = state; frame != null; frame = frame.outerFrameState()) {
+                place.append(place.isEmpty() ? "" : " < ").append(frame.getMethod().format("%h.%n(%p)")).append('@').append(frame.bci);
+            }
+            return place.isEmpty() ? "?" : place.toString();
+        }
+
+        void writeChecks(Path file) {
+            List<String> lines = new ArrayList<>(checkLines);
+            Collections.sort(lines);
+            lines.add(0, "# method\tplace of the exception\tkind\tdecided by");
+            try {
+                Files.write(file, lines);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
         }
 
@@ -433,6 +600,9 @@ public final class AbstractInterpretationFeature implements InternalFeature {
             for (ParameterNode parameter : graph.getNodes(ParameterNode.TYPE)) {
                 out.append("    parameter ").append(parameter.index()).append(": ").append(environment.parameter(parameter)).append(", stamp ").append(parameter.stamp(NodeView.DEFAULT)).append('\n');
             }
+            if (!environment.fieldsAtEntry().isEmpty()) {
+                out.append("    fields at entry: ").append(environment.fieldsAtEntry()).append('\n');
+            }
             for (HIRBlock block : result.cfg().getBlocks()) {
                 boolean reachable = result.isReachable(block);
                 out.append("    block ").append(block.getId()).append(reachable ? "" : " never runs").append(", from");
@@ -453,6 +623,10 @@ public final class AbstractInterpretationFeature implements InternalFeature {
                                         .append('\n');
                     } else if (node instanceof ValueNode value && !(node instanceof AbstractBeginNode) && !(value.stamp(NodeView.DEFAULT) instanceof VoidStamp)) {
                         out.append("      ").append(node).append(" = ").append(reachable ? result.valueAtEntry(value, block) : "-").append(", stamp ").append(value.stamp(NodeView.DEFAULT));
+                        FieldFacts.Fact<Stamp> fact = result.fieldLoads().get(value);
+                        if (fact != null) {
+                            out.append(", field fact ").append(fact);
+                        }
                         if (reachable) {
                             for (Node input : node.inputs()) {
                                 if (input instanceof ValueNode inputValue && !(input instanceof FrameState)) {
@@ -526,6 +700,16 @@ public final class AbstractInterpretationFeature implements InternalFeature {
                             narrowerOtherParameters.sum());
             out.printf("  used results of reachable calls %,d: narrower than their stamps %,d integers (%,d constants), %,d others%n", callResults.sum(), narrowerIntegerResults.sum(),
                             constantResults.sum(), narrowerOtherResults.sum());
+            if (fieldLoads.sum() > 0) {
+                out.printf("  loads narrowed by field facts %,d, of which %,d with an array length%n", fieldLoads.sum(), fieldLengths.sum());
+            }
+            List<String> kinds = new ArrayList<>(passingChecks.keySet());
+            Collections.sort(kinds);
+            StringBuilder checks = new StringBuilder();
+            for (String kind : kinds) {
+                checks.append(checks.isEmpty() ? "" : ", ").append(kind).append(' ').append(String.format("%,d", passingChecks.get(kind).sum()));
+            }
+            out.println("  explicit checks found to always pass, not by the graph's stamps: " + (checks.isEmpty() ? "none" : checks));
             print(out, "newly decided", newlyDecidedExamples, 10);
             List<String> neverCalledLines = new ArrayList<>();
             for (ResolvedJavaMethod method : neverCalled) {

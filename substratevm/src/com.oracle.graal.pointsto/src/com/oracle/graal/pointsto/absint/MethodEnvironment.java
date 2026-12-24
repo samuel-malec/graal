@@ -24,8 +24,12 @@
  */
 package com.oracle.graal.pointsto.absint;
 
+import java.util.Map;
+import java.util.Set;
+
 import jdk.graal.compiler.nodes.Invoke;
 import jdk.graal.compiler.nodes.ParameterNode;
+import jdk.vm.ci.meta.ResolvedJavaField;
 
 /**
  * What a method's surroundings tell {@link MethodAnalysis}: the values its parameters arrive with
@@ -54,6 +58,29 @@ public interface MethodEnvironment<V> {
      */
     default boolean invokeReturns(Invoke invoke) {
         return true;
+    }
+
+    /**
+     * Whether {@code field} can have {@linkplain FieldFacts facts}: an instance field that nothing
+     * outside the analyzed code writes (not through {@code Unsafe}, reflection or JNI) and that is
+     * not volatile. False for every field when nothing is known.
+     */
+    default boolean tracksField(ResolvedJavaField field) {
+        return false;
+    }
+
+    /** The facts on the parameters' fields when the method starts. */
+    default Map<FieldFacts.Key, FieldFacts.Fact<V>> fieldsAtEntry() {
+        return Map.of();
+    }
+
+    /**
+     * The fields {@code invoke} may write, through any of the methods it can call: its kill set.
+     * Null if it may write anything, which includes a call that may order this thread with another
+     * (a lock, a volatile access): then every fact goes.
+     */
+    default Set<? extends ResolvedJavaField> invokeWrites(Invoke invoke) {
+        return null;
     }
 
     /** Knows nothing: every parameter and call result is just its node's top. */

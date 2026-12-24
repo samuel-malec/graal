@@ -44,6 +44,8 @@ import jdk.graal.compiler.nodes.extended.IntegerSwitchNode;
 import jdk.graal.compiler.nodes.extended.SwitchNode;
 import jdk.graal.compiler.nodes.spi.ValueProxy;
 import jdk.vm.ci.code.CodeUtil;
+import jdk.vm.ci.meta.JavaKind;
+import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.TriState;
 
 /**
@@ -111,6 +113,32 @@ public final class StampSemantics implements ValueSemantics<Stamp> {
             return LATTICE.join(values.valueOf(conditional.trueValue()), values.valueOf(conditional.falseValue()));
         }
         return top(node);
+    }
+
+    @Override
+    public Stamp intConstant(int value) {
+        return IntegerStamp.create(32, value, value);
+    }
+
+    @Override
+    public Stamp stored(ResolvedJavaField field, Stamp value) {
+        JavaKind kind = field.getJavaKind();
+        if (kind.getStackKind() == kind) {
+            /* int, long, float, double and objects are loaded as they were stored. */
+            return value;
+        }
+        /*
+         * A boolean, byte, short or char field keeps only the low bits of the int stored, so the
+         * value is known only if it already fits.
+         */
+        if (value instanceof IntegerStamp stored && stored.getBits() == 32) {
+            long min = kind == JavaKind.Boolean || kind == JavaKind.Char ? 0 : kind.getMinValue();
+            long max = kind == JavaKind.Boolean ? 1 : kind.getMaxValue();
+            if (stored.lowerBound() >= min && stored.upperBound() <= max) {
+                return value;
+            }
+        }
+        return null;
     }
 
     @Override

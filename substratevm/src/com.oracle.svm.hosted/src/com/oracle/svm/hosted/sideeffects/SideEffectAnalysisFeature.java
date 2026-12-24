@@ -34,6 +34,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.ListIterator;
 
+import org.graalvm.nativeimage.ImageSingletons;
+
 import com.oracle.graal.pointsto.PointsToAnalysis;
 import com.oracle.graal.pointsto.export.ExceptionModel;
 import com.oracle.graal.pointsto.export.KillSetTable;
@@ -51,6 +53,10 @@ import com.oracle.svm.core.util.UserError;
 import com.oracle.svm.hosted.FeatureImpl;
 import com.oracle.svm.shared.feature.AutomaticallyRegisteredFeature;
 import com.oracle.svm.shared.option.HostedOptionKey;
+import com.oracle.svm.shared.singletons.traits.BuiltinTraits.BuildtimeAccessOnly;
+import com.oracle.svm.shared.singletons.traits.BuiltinTraits.DisallowLayered;
+import com.oracle.svm.shared.singletons.traits.BuiltinTraits.NoLayeredCallbacks;
+import com.oracle.svm.shared.singletons.traits.SingletonTraits;
 
 import jdk.graal.compiler.options.Option;
 import jdk.graal.compiler.options.OptionStability;
@@ -97,6 +103,7 @@ import jdk.graal.compiler.phases.util.Providers;
  * that needs a barrier.
  */
 @AutomaticallyRegisteredFeature
+@SingletonTraits(access = BuildtimeAccessOnly.class, layeredCallbacks = NoLayeredCallbacks.class, other = DisallowLayered.class)
 public final class SideEffectAnalysisFeature implements InternalFeature {
 
     public static final class Options {
@@ -219,6 +226,23 @@ public final class SideEffectAnalysisFeature implements InternalFeature {
     @Override
     public boolean isInConfiguration(IsInConfigurationAccess access) {
         return Options.SideEffectAnalysis.getValue();
+    }
+
+    @Override
+    public void afterRegistration(AfterRegistrationAccess access) {
+        /* Published for other features: the abstract interpretation's field facts use the kill sets. */
+        if (!ImageSingletons.contains(SideEffectAnalysisFeature.class)) {
+            ImageSingletons.add(SideEffectAnalysisFeature.class, this);
+        }
+    }
+
+    /**
+     * What each method may write, worked out after the analysis, by analysis method. Null before
+     * {@code afterAnalysis}, and unless calls are narrowed with kill sets built in the image builder
+     * ({@code -H:SideEffectAnalysisKillSets=build}): the upper bound of {@code none} is never sound.
+     */
+    public KillSetTable killSetTable() {
+        return killSets.table();
     }
 
     @Override

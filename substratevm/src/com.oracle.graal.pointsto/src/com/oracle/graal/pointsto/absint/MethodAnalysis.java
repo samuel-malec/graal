@@ -28,13 +28,17 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.graalvm.collections.EconomicMap;
 import org.graalvm.collections.EconomicSet;
 import org.graalvm.collections.Equivalence;
 import org.graalvm.collections.UnmodifiableEconomicMap;
 import org.graalvm.collections.UnmodifiableMapCursor;
+import org.graalvm.word.LocationIdentity;
 
 import jdk.graal.compiler.core.common.cfg.CFGLoop;
 import jdk.graal.compiler.core.common.type.VoidStamp;
@@ -47,6 +51,7 @@ import jdk.graal.compiler.nodes.AbstractBeginNode;
 import jdk.graal.compiler.nodes.AbstractEndNode;
 import jdk.graal.compiler.nodes.AbstractFixedGuardNode;
 import jdk.graal.compiler.nodes.AbstractMergeNode;
+import jdk.graal.compiler.nodes.FieldLocationIdentity;
 import jdk.graal.compiler.nodes.FixedNode;
 import jdk.graal.compiler.nodes.IfNode;
 import jdk.graal.compiler.nodes.Invoke;
@@ -55,6 +60,7 @@ import jdk.graal.compiler.nodes.LogicNegationNode;
 import jdk.graal.compiler.nodes.LogicNode;
 import jdk.graal.compiler.nodes.LoopBeginNode;
 import jdk.graal.compiler.nodes.LoopEndNode;
+import jdk.graal.compiler.nodes.NamedLocationIdentity;
 import jdk.graal.compiler.nodes.NodeView;
 import jdk.graal.compiler.nodes.ParameterNode;
 import jdk.graal.compiler.nodes.PhiNode;
@@ -67,7 +73,16 @@ import jdk.graal.compiler.nodes.WithExceptionNode;
 import jdk.graal.compiler.nodes.cfg.ControlFlowGraph;
 import jdk.graal.compiler.nodes.cfg.HIRBlock;
 import jdk.graal.compiler.nodes.extended.SwitchNode;
+import jdk.graal.compiler.nodes.java.AbstractNewArrayNode;
+import jdk.graal.compiler.nodes.java.ArrayLengthNode;
+import jdk.graal.compiler.nodes.java.LoadFieldNode;
+import jdk.graal.compiler.nodes.java.NewArrayWithExceptionNode;
+import jdk.graal.compiler.nodes.java.StoreFieldNode;
+import jdk.graal.compiler.nodes.memory.MemoryKill;
 import jdk.graal.compiler.nodes.spi.ValueProxy;
+import jdk.graal.compiler.nodes.virtual.AllocatedObjectNode;
+import jdk.graal.compiler.nodes.virtual.VirtualArrayNode;
+import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.TriState;
 
 /**
@@ -122,6 +137,10 @@ public final class MethodAnalysis<V> {
     private final EconomicMap<IfNode, TriState> outcomes = EconomicMap.create(Equivalence.IDENTITY);
     private final EconomicMap<ReturnNode, V> returns = EconomicMap.create(Equivalence.IDENTITY);
     private final EconomicMap<Node, List<V>> arguments = EconomicMap.create(Equivalence.IDENTITY);
+    /** Per call, the facts on its arguments' fields, keyed by the callee's parameters; only calls that pass some. */
+    private final EconomicMap<Node, Map<FieldFacts.Key, FieldFacts.Fact<V>>> argumentFields = EconomicMap.create(Equivalence.IDENTITY);
+    /** The loads a field fact narrowed, with that fact; an array length of such a load gets the fact's length. */
+    private final EconomicMap<ValueNode, FieldFacts.Fact<V>> loadFacts = EconomicMap.create(Equivalence.IDENTITY);
 
     private int blockVisits;
     private int maxBlockVisits;
@@ -272,7 +291,8 @@ public final class MethodAnalysis<V> {
 
     private State<V> entryState(HIRBlock block) {
         if (block == cfg.getStartBlock()) {
-            return State.empty();
+            Map<FieldFacts.Key, FieldFacts.Fact<V>> atEntry = environment.fieldsAtEntry();
+            return atEntry.isEmpty() ? State.empty() : new State<>(EconomicMap.emptyMap(), atEntry);
         }
         AbstractBeginNode begin = block.getBeginNode();
         GraalError.guarantee(!(begin instanceof LoopBeginNode), "loop header %s must be processed as a loop", block);
@@ -378,9 +398,13 @@ public final class MethodAnalysis<V> {
                     values.add(evaluator.valueOf(argument));
                 }
                 arguments.put(invoke.asNode(), values);
+                Map<FieldFacts.Key, FieldFacts.Fact<V>> passed = evaluator.argumentFields(invoke);
+                if (!passed.isEmpty()) {
+                    argumentFields.put(invoke.asNode(), passed);
+                }
             }
             if (node instanceof ValueNode value && !(node instanceof AbstractBeginNode) && hasValue(value)) {
-                V result = evaluateFixed(value, evaluator);
+                V result = withFieldFact(value, evaluateFixed(value, evaluator), evaluator);
                 definitions.set(value, result);
                 if (lattice.isBottom(result) && !(node instanceof WithExceptionNode)) {
                     /* The node never produces a value, so nothing after it in the block runs. */
@@ -389,6 +413,7 @@ public final class MethodAnalysis<V> {
                     break;
                 }
             }
+            memoryEffect(node, evaluator);
             if (node instanceof Invoke invoke && !(node instanceof WithExceptionNode) && !environment.invokeReturns(invoke)) {
                 /* The call never returns, so nothing after it in the block runs. */
                 evaluator.markInfeasible();
@@ -436,6 +461,119 @@ public final class MethodAnalysis<V> {
             returns.removeKey(returnNode);
         } else if (node instanceof Invoke) {
             arguments.removeKey(node);
+            argumentFields.removeKey(node);
+        } else if (node instanceof LoadFieldNode load) {
+            loadFacts.removeKey(load);
+        }
+    }
+
+    /* Facts on the parameters' fields (FieldFacts). */
+
+    /** {@code value}, the value of a fixed node, narrowed by what the field facts say about it. */
+    private V withFieldFact(ValueNode node, V value, Evaluator evaluator) {
+        if (node instanceof LoadFieldNode load && !load.isStatic()) {
+            FieldFacts.Fact<V> fact = evaluator.fieldFact(load.object(), load.field());
+            if (fact != null) {
+                loadFacts.put(load, fact);
+                return lattice.meet(value, fact.value());
+            }
+        } else if (node instanceof ArrayLengthNode arrayLength) {
+            V length = lengthOf(arrayLength.array(), evaluator);
+            if (length != null) {
+                return lattice.meet(value, length);
+            }
+        }
+        return value;
+    }
+
+    /**
+     * The range of the length of the array {@code array} is, if known: an array allocated in this
+     * method, or one loaded from a field with a fact. Null if unknown.
+     */
+    private V lengthOf(ValueNode array, Evaluator evaluator) {
+        ValueNode base = original(array);
+        if (base instanceof AbstractNewArrayNode newArray) {
+            return evaluator.valueOf(newArray.length());
+        }
+        if (base instanceof NewArrayWithExceptionNode newArray) {
+            /* Native Image's allocations have an exception edge. */
+            return evaluator.valueOf(newArray.length());
+        }
+        if (base instanceof AllocatedObjectNode allocated && allocated.getVirtualObject() instanceof VirtualArrayNode virtualArray) {
+            /* An allocation escape analysis made virtual, then committed: its length is fixed. */
+            return semantics.intConstant(virtualArray.entryCount());
+        }
+        FieldFacts.Fact<V> fact = loadFacts.get(base);
+        return fact == null ? null : fact.length();
+    }
+
+    /** The node {@code node} stands for, through Pi nodes and proxies, which have the same value. */
+    private static ValueNode original(ValueNode node) {
+        ValueNode current = node;
+        while (current instanceof ValueProxy proxy) {
+            current = proxy.getOriginalNode();
+        }
+        return current;
+    }
+
+    /**
+     * What {@code node} does to the field facts: a store to a field sets the fact if it goes
+     * through a parameter and drops every other fact on that field (any object may be that
+     * parameter); a call drops the facts on the fields its kill set writes, all of them if it may
+     * write anything; an access that orders memory (volatile, a lock, a fence) and any other write
+     * the facts can't name drop all of them.
+     */
+    private void memoryEffect(FixedNode node, Evaluator evaluator) {
+        if (node instanceof StoreFieldNode store) {
+            if (store.ordersMemoryAccesses()) {
+                evaluator.killAllFields();
+                return;
+            }
+            ResolvedJavaField field = store.field();
+            evaluator.killField(field);
+            if (!store.isStatic() && environment.tracksField(field) && original(store.object()) instanceof ParameterNode parameter) {
+                V stored = semantics.stored(field, evaluator.valueOf(store.value()));
+                if (stored != null) {
+                    evaluator.setFieldFact(new FieldFacts.Key(parameter.index(), field), new FieldFacts.Fact<>(stored, lengthOf(store.value(), evaluator)));
+                }
+            }
+        } else if (node instanceof LoadFieldNode load) {
+            if (load.ordersMemoryAccesses()) {
+                evaluator.killAllFields();
+            }
+        } else if (node instanceof Invoke invoke) {
+            if (!evaluator.hasFieldFacts()) {
+                return;
+            }
+            Set<? extends ResolvedJavaField> writes = environment.invokeWrites(invoke);
+            if (writes == null) {
+                evaluator.killAllFields();
+            } else {
+                for (ResolvedJavaField field : writes) {
+                    evaluator.killField(field);
+                }
+            }
+        } else if (node instanceof AbstractBeginNode) {
+            /* A begin after a call kills what the call does, which the call already took care of. */
+            return;
+        } else if (MemoryKill.isSingleMemoryKill(node)) {
+            kill(MemoryKill.asSingleMemoryKill(node).getKilledLocationIdentity(), evaluator);
+        } else if (MemoryKill.isMultiMemoryKill(node)) {
+            for (LocationIdentity location : MemoryKill.asMultiMemoryKill(node).getKilledLocationIdentities()) {
+                kill(location, evaluator);
+            }
+        }
+    }
+
+    private void kill(LocationIdentity location, Evaluator evaluator) {
+        if (location.isInit() || location.equals(MemoryKill.NO_LOCATION) || NamedLocationIdentity.isArrayLocation(location)) {
+            /* A new object, or array elements: no field of an existing object changes. */
+            return;
+        }
+        if (location instanceof FieldLocationIdentity fieldLocation) {
+            evaluator.killField(fieldLocation.getField());
+        } else {
+            evaluator.killAllFields();
         }
     }
 
@@ -475,6 +613,10 @@ public final class MethodAnalysis<V> {
         if (states.size() == 1) {
             return first;
         }
+        Map<FieldFacts.Key, FieldFacts.Fact<V>> fields = first.fields;
+        for (int i = 1; i < states.size(); i++) {
+            fields = FieldFacts.join(lattice, fields, states.get(i).fields);
+        }
         EconomicMap<ValueNode, V> joined = null;
         UnmodifiableMapCursor<ValueNode, V> cursor = first.narrowed.getEntries();
         outer: while (cursor.advance()) {
@@ -492,7 +634,7 @@ public final class MethodAnalysis<V> {
             }
             joined.put(node, value);
         }
-        return joined == null ? State.empty() : new State<>(joined);
+        return new State<>(joined == null ? EconomicMap.emptyMap() : joined, fields);
     }
 
     private boolean leq(LoopInput<V> a, LoopInput<V> b) {
@@ -508,7 +650,7 @@ public final class MethodAnalysis<V> {
                 return false;
             }
         }
-        return true;
+        return FieldFacts.leq(lattice, a.state.fields, b.state.fields);
     }
 
     private LoopInput<V> join(LoopInput<V> a, LoopInput<V> b) {
@@ -535,7 +677,8 @@ public final class MethodAnalysis<V> {
                 widened.put(cursor.getKey(), lattice.widen(cursor.getValue(), other, widenTo));
             }
         }
-        return new LoopInput<>(widened == null ? State.empty() : new State<>(widened), values);
+        Map<FieldFacts.Key, FieldFacts.Fact<V>> fields = FieldFacts.widen(lattice, a.state.fields, b.state.fields, widenTo);
+        return new LoopInput<>(new State<>(widened == null ? EconomicMap.emptyMap() : widened, fields), values);
     }
 
     /** What both {@code a} and {@code b} allow: used for narrowing, where both are sound. */
@@ -550,7 +693,7 @@ public final class MethodAnalysis<V> {
             V value = met.get(cursor.getKey());
             met.put(cursor.getKey(), value == null ? cursor.getValue() : lattice.meet(value, cursor.getValue()));
         }
-        return new LoopInput<>(new State<>(met), values);
+        return new LoopInput<>(new State<>(met, FieldFacts.meet(lattice, a.state.fields, b.state.fields)), values);
     }
 
     /* Accessors for MethodResult. */
@@ -573,6 +716,14 @@ public final class MethodAnalysis<V> {
 
     EconomicMap<Node, List<V>> arguments() {
         return arguments;
+    }
+
+    EconomicMap<Node, Map<FieldFacts.Key, FieldFacts.Fact<V>>> argumentFields() {
+        return argumentFields;
+    }
+
+    EconomicMap<ValueNode, FieldFacts.Fact<V>> loadFacts() {
+        return loadFacts;
     }
 
     Lattice<V> lattice() {
@@ -606,12 +757,15 @@ public final class MethodAnalysis<V> {
      */
     static final class State<V> {
 
-        private static final State<?> EMPTY = new State<>(EconomicMap.emptyMap());
+        private static final State<?> EMPTY = new State<>(EconomicMap.emptyMap(), Map.of());
 
         final UnmodifiableEconomicMap<ValueNode, V> narrowed;
+        /** The facts on the parameters' fields on this path ({@link FieldFacts}). */
+        final Map<FieldFacts.Key, FieldFacts.Fact<V>> fields;
 
-        State(UnmodifiableEconomicMap<ValueNode, V> narrowed) {
+        State(UnmodifiableEconomicMap<ValueNode, V> narrowed, Map<FieldFacts.Key, FieldFacts.Fact<V>> fields) {
             this.narrowed = narrowed;
+            this.fields = fields;
         }
 
         @SuppressWarnings("unchecked")
@@ -642,6 +796,8 @@ public final class MethodAnalysis<V> {
         private final State<V> state;
         /** Copy of the state's narrowed values, made when the first value is narrowed. */
         private EconomicMap<ValueNode, V> narrowed;
+        /** Copy of the state's field facts, made when the first one changes. */
+        private Map<FieldFacts.Key, FieldFacts.Fact<V>> fields;
         private boolean infeasible;
         private final EconomicMap<ValueNode, V> cache = EconomicMap.create(Equivalence.IDENTITY);
         private final EconomicSet<ValueNode> inProgress = EconomicSet.create(Equivalence.IDENTITY);
@@ -655,7 +811,76 @@ public final class MethodAnalysis<V> {
             if (infeasible) {
                 return null;
             }
-            return narrowed == null ? state : new State<>(narrowed);
+            if (narrowed == null && fields == null) {
+                return state;
+            }
+            return new State<>(narrowed != null ? narrowed : state.narrowed, fields != null ? Map.copyOf(fields) : state.fields);
+        }
+
+        private Map<FieldFacts.Key, FieldFacts.Fact<V>> fields() {
+            return fields != null ? fields : state.fields;
+        }
+
+        boolean hasFieldFacts() {
+            return !fields().isEmpty();
+        }
+
+        /** The fact on {@code object.field} if {@code object} is a parameter that has one, else null. */
+        FieldFacts.Fact<V> fieldFact(ValueNode object, ResolvedJavaField field) {
+            if (original(object) instanceof ParameterNode parameter) {
+                return fields().get(new FieldFacts.Key(parameter.index(), field));
+            }
+            return null;
+        }
+
+        void setFieldFact(FieldFacts.Key key, FieldFacts.Fact<V> fact) {
+            if (fields == null) {
+                fields = new HashMap<>(state.fields);
+            }
+            fields.put(key, fact);
+        }
+
+        /** Drops the facts on {@code field}, whichever parameter they are on. */
+        void killField(ResolvedJavaField field) {
+            Map<FieldFacts.Key, FieldFacts.Fact<V>> current = fields();
+            for (FieldFacts.Key key : current.keySet()) {
+                if (key.field().equals(field)) {
+                    if (fields == null) {
+                        fields = new HashMap<>(state.fields);
+                    }
+                    fields.keySet().removeIf(k -> k.field().equals(field));
+                    return;
+                }
+            }
+        }
+
+        void killAllFields() {
+            if (!fields().isEmpty()) {
+                fields = new HashMap<>();
+            }
+        }
+
+        /**
+         * The facts {@code invoke} passes on its arguments' fields, keyed by the callee's parameters:
+         * those of the arguments that are parameters of this method.
+         */
+        Map<FieldFacts.Key, FieldFacts.Fact<V>> argumentFields(Invoke invoke) {
+            Map<FieldFacts.Key, FieldFacts.Fact<V>> current = fields();
+            if (current.isEmpty()) {
+                return Map.of();
+            }
+            Map<FieldFacts.Key, FieldFacts.Fact<V>> passed = new HashMap<>();
+            List<ValueNode> arguments = invoke.callTarget().arguments();
+            for (int i = 0; i < arguments.size(); i++) {
+                if (original(arguments.get(i)) instanceof ParameterNode parameter) {
+                    for (Map.Entry<FieldFacts.Key, FieldFacts.Fact<V>> entry : current.entrySet()) {
+                        if (entry.getKey().parameter() == parameter.index()) {
+                            passed.put(new FieldFacts.Key(i, entry.getKey().field()), entry.getValue());
+                        }
+                    }
+                }
+            }
+            return passed.isEmpty() ? Map.of() : Map.copyOf(passed);
         }
 
         boolean isInfeasible() {

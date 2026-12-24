@@ -30,8 +30,11 @@ import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -48,6 +51,7 @@ import jdk.graal.compiler.nodes.Invoke;
 import jdk.graal.compiler.nodes.ParameterNode;
 import jdk.graal.compiler.nodes.StructuredGraph;
 import jdk.graal.compiler.nodes.ValueNode;
+import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.ResolvedJavaMethod;
 
 /**
@@ -108,6 +112,19 @@ public final class ProgramAnalysis<V> {
          * outside {@link #methods()} makes the call's result unknown too.
          */
         Collection<? extends ResolvedJavaMethod> callees(Invoke invoke);
+
+        /** Whether {@code field} can have field facts ({@link MethodEnvironment#tracksField}); none by default. */
+        default boolean tracksField(ResolvedJavaField field) {
+            return false;
+        }
+
+        /**
+         * The fields a call to {@code method} may write, itself or through what it calls: its kill
+         * set. Null if it may write anything, which is the default.
+         */
+        default Set<? extends ResolvedJavaField> writes(ResolvedJavaMethod method) {
+            return null;
+        }
     }
 
     /**
@@ -318,6 +335,14 @@ public final class ProgramAnalysis<V> {
         return info(method).parameters;
     }
 
+    /**
+     * The facts on {@code method}'s parameters' fields when it starts ({@link FieldFacts}): those
+     * every call passes. Empty if none, or if the method is never called.
+     */
+    public Map<FieldFacts.Key, FieldFacts.Fact<V>> parameterFields(ResolvedJavaMethod method) {
+        return info(method).fields;
+    }
+
     /** The methods with a call site that can call {@code method}. */
     public List<ResolvedJavaMethod> callers(ResolvedJavaMethod method) {
         List<ResolvedJavaMethod> callers = new ArrayList<>();
@@ -340,9 +365,9 @@ public final class ProgramAnalysis<V> {
             Info<V> b = other.infos[i];
             GraalError.guarantee(a.method.equals(b.method), "not the same program: %s and %s", a.method, b.method);
             String name = a.method.format("%H.%n(%p)");
-            if (!Objects.equals(a.parameters, b.parameters)) {
+            if (!Objects.equals(entry(a), entry(b))) {
                 if (count++ < 5) {
-                    differences.add(name + " parameters " + a.parameters + " and " + b.parameters);
+                    differences.add(name + " parameters " + entry(a) + " and " + entry(b));
                 }
             }
             if (!Objects.equals(returnEntry(a), returnEntry(b))) {
@@ -494,6 +519,33 @@ public final class ProgramAnalysis<V> {
                 return null;
             }
             return values.get(parameter.index());
+        }
+
+        @Override
+        public boolean tracksField(ResolvedJavaField field) {
+            return program.tracksField(field);
+        }
+
+        @Override
+        public Map<FieldFacts.Key, FieldFacts.Fact<V>> fieldsAtEntry() {
+            return info.openReason != null || info.parameters == null ? Map.of() : info.fields;
+        }
+
+        @Override
+        public Set<? extends ResolvedJavaField> invokeWrites(Invoke invoke) {
+            CallSite site = sites.get(invoke.asNode());
+            if (site == null || site.unknown()) {
+                return null;
+            }
+            Set<ResolvedJavaField> all = new HashSet<>();
+            for (int callee : site.callees()) {
+                Set<? extends ResolvedJavaField> writes = program.writes(infos[callee].method);
+                if (writes == null) {
+                    return null;
+                }
+                all.addAll(writes);
+            }
+            return all;
         }
 
         @Override
@@ -802,7 +854,7 @@ public final class ProgramAnalysis<V> {
             }
             for (int member : component) {
                 Info<V> info = infos[member];
-                info.returnInputs = info.parameters;
+                info.returnInputs = entry(info);
                 info.returnAnalyzed = true;
             }
         }
@@ -825,7 +877,7 @@ public final class ProgramAnalysis<V> {
         int[] component = components[c];
         for (int member : component) {
             Info<V> info = infos[member];
-            if (!info.returnAnalyzed || !Objects.equals(info.parameters, info.returnInputs)) {
+            if (!info.returnAnalyzed || !Objects.equals(entry(info), info.returnInputs)) {
                 return false;
             }
             for (int callee : info.callees) {
@@ -945,6 +997,7 @@ public final class ProgramAnalysis<V> {
     private void startParameterPhase() {
         for (Info<V> info : infos) {
             info.parameters = info.openReason != null ? unknownParameters(info) : null;
+            info.fields = Map.of();
             info.queued = null;
             info.changes = 0;
         }
@@ -958,9 +1011,9 @@ public final class ProgramAnalysis<V> {
         if (reuseParameters(c)) {
             return;
         }
-        List<List<V>> before = new ArrayList<>(component.length);
+        List<ParameterEntry<V>> before = new ArrayList<>(component.length);
         for (int member : component) {
-            before.add(infos[member].parameters);
+            before.add(entry(infos[member]));
             infos[member].passed = null;
         }
         if (recursive[c]) {
@@ -974,7 +1027,7 @@ public final class ProgramAnalysis<V> {
         for (int i = 0; i < component.length; i++) {
             Info<V> info = infos[component[i]];
             info.parameterInputs = before.get(i);
-            info.parameterResult = info.parameters;
+            info.parameterResult = entry(info);
             info.parameterAnalyzed = true;
         }
     }
@@ -992,7 +1045,7 @@ public final class ProgramAnalysis<V> {
         int[] component = components[c];
         for (int member : component) {
             Info<V> info = infos[member];
-            if (!info.parameterAnalyzed || !Objects.equals(info.parameters, info.parameterInputs)) {
+            if (!info.parameterAnalyzed || !Objects.equals(entry(info), info.parameterInputs)) {
                 return false;
             }
             for (int callee : info.callees) {
@@ -1003,15 +1056,16 @@ public final class ProgramAnalysis<V> {
         }
         for (int member : component) {
             Info<V> info = infos[member];
-            info.parameters = info.parameterResult;
+            info.parameters = info.parameterResult == null ? null : info.parameterResult.values();
+            info.fields = info.parameterResult == null ? Map.of() : info.parameterResult.fields();
             if (info.passed != null) {
                 for (int site = 0; site < info.passed.length; site++) {
                     if (info.passed[site] != null) {
-                        for (List<V> arguments : info.passed[site]) {
+                        for (Arguments<V> arguments : info.passed[site]) {
                             for (int callee : info.callSites[site].callees()) {
                                 Info<V> target = infos[callee];
                                 if (target.component != c && target.openReason == null) {
-                                    queue(target, new Arguments<>(info.index, site, arguments));
+                                    queue(target, arguments);
                                 }
                             }
                         }
@@ -1022,8 +1076,24 @@ public final class ProgramAnalysis<V> {
         return true;
     }
 
-    /** Arguments one call passed, kept until the callee's component is analyzed. */
-    private record Arguments<V>(int caller, int site, List<V> values) {
+    /**
+     * Arguments one call passed, and the facts on their fields keyed by the callee's parameters, kept
+     * until the callee's component is analyzed.
+     */
+    private record Arguments<V>(int caller, int site, List<V> values, Map<FieldFacts.Key, FieldFacts.Fact<V>> fields) {
+    }
+
+    /** A parameter table entry: the values, and the facts on the parameters' fields. */
+    private record ParameterEntry<V>(List<V> values, Map<FieldFacts.Key, FieldFacts.Fact<V>> fields) {
+        @Override
+        public String toString() {
+            return fields.isEmpty() ? values.toString() : values + " " + fields;
+        }
+    }
+
+    /** The method's parameter table entry, null if it is never called. */
+    private static <V> ParameterEntry<V> entry(Info<V> info) {
+        return info.parameters == null ? null : new ParameterEntry<>(info.parameters, info.fields);
     }
 
     /** By caller, then call site; the sort is stable, so one call's arguments keep their order. */
@@ -1048,7 +1118,7 @@ public final class ProgramAnalysis<V> {
         info.queued = null;
         queued.sort(ARGUMENT_ORDER);
         for (Arguments<V> arguments : queued) {
-            growParameters(info, arguments.values(), false);
+            growParameters(info, arguments.values(), arguments.fields(), false);
         }
     }
 
@@ -1080,10 +1150,12 @@ public final class ProgramAnalysis<V> {
                 List<Arguments<V>> received = inside.get(target);
                 received.sort(ARGUMENT_ORDER);
                 List<V> joined = null;
+                Map<FieldFacts.Key, FieldFacts.Fact<V>> joinedFields = null;
                 for (Arguments<V> arguments : received) {
                     joined = joinArguments(joined, arguments.values());
+                    joinedFields = joinedFields == null ? arguments.fields() : FieldFacts.join(lattice, joinedFields, arguments.fields());
                 }
-                if (growParameters(target, joined, true)) {
+                if (growParameters(target, joined, joinedFields, true)) {
                     next.set(target.index);
                 }
             }
@@ -1098,7 +1170,7 @@ public final class ProgramAnalysis<V> {
     private void analyzeForParameters(Info<V> info, EconomicMap<Info<V>, List<Arguments<V>>> inside) {
         if (info.failed) {
             for (int site = 0; site < info.callSites.length; site++) {
-                pass(info, site, null, inside);
+                pass(info, site, null, Map.of(), inside);
             }
             return;
         }
@@ -1111,8 +1183,10 @@ public final class ProgramAnalysis<V> {
                     continue;
                 }
                 List<V> arguments;
+                Map<FieldFacts.Key, FieldFacts.Fact<V>> fields = Map.of();
                 if (result != null && result.isComplete()) {
                     arguments = result.arguments(invokes.get(site));
+                    fields = result.argumentFields(invokes.get(site));
                     if (arguments == null) {
                         /* The call never runs. */
                         continue;
@@ -1121,7 +1195,7 @@ public final class ProgramAnalysis<V> {
                     /* Nothing known from the analysis: the arguments' own stamps still hold. */
                     arguments = tops(invokes.get(site));
                 }
-                pass(info, site, arguments, inside);
+                pass(info, site, arguments, fields, inside);
             }
             return null;
         });
@@ -1132,10 +1206,10 @@ public final class ProgramAnalysis<V> {
      * other components, for {@link #reuseParameters}.
      */
     @SuppressWarnings("unchecked")
-    private void pass(Info<V> caller, int site, List<V> arguments, EconomicMap<Info<V>, List<Arguments<V>>> inside) {
+    private void pass(Info<V> caller, int site, List<V> arguments, Map<FieldFacts.Key, FieldFacts.Fact<V>> fields, EconomicMap<Info<V>, List<Arguments<V>>> inside) {
         CallSite callSite = caller.callSites[site];
         List<V> given = arguments != null ? arguments : Collections.nCopies(callSite.arguments(), null);
-        Arguments<V> passed = new Arguments<>(caller.index, site, given);
+        Arguments<V> passed = new Arguments<>(caller.index, site, given, arguments != null ? fields : Map.of());
         boolean toOthers = false;
         for (int callee : callSite.callees()) {
             Info<V> target = infos[callee];
@@ -1156,17 +1230,17 @@ public final class ProgramAnalysis<V> {
                 }
             } else {
                 /* Giving up on the component: its methods' parameters are already unknown. */
-                growParameters(target, given, false);
+                growParameters(target, given, passed.fields(), false);
             }
         }
         if (toOthers) {
             if (caller.passed == null) {
-                caller.passed = (List<List<V>>[]) new List<?>[caller.callSites.length];
+                caller.passed = (List<Arguments<V>>[]) new List<?>[caller.callSites.length];
             }
             if (caller.passed[site] == null) {
                 caller.passed[site] = new ArrayList<>();
             }
-            caller.passed[site].add(given);
+            caller.passed[site].add(passed);
         }
     }
 
@@ -1198,15 +1272,26 @@ public final class ProgramAnalysis<V> {
      * Joins {@code arguments} into {@code target}'s parameters; null elements are unknown. Returns
      * whether they grew.
      */
-    private boolean growParameters(Info<V> target, List<V> arguments, boolean widen) {
+    private boolean growParameters(Info<V> target, List<V> arguments, Map<FieldFacts.Key, FieldFacts.Fact<V>> fields, boolean widen) {
         if (target.openReason != null) {
             return false;
         }
         List<V> current = target.parameters;
         if (current == null) {
             target.parameters = Collections.unmodifiableList(new ArrayList<>(arguments));
+            target.fields = fields;
             return true;
         }
+        Map<FieldFacts.Key, FieldFacts.Fact<V>> nextFields = target.fields;
+        if (!FieldFacts.leq(lattice, fields, target.fields)) {
+            if (widen && target.changes >= limits.wideningDelay()) {
+                nextFields = FieldFacts.widen(lattice, target.fields, fields, methodLimits.thresholdsFor(target.changes - limits.wideningDelay() + 1, target.thresholds));
+            } else {
+                nextFields = FieldFacts.join(lattice, target.fields, fields);
+            }
+        }
+        boolean fieldsGrew = !nextFields.equals(target.fields);
+        target.fields = nextFields;
         List<V> next = null;
         for (int i = 0; i < current.size(); i++) {
             V before = current.get(i);
@@ -1230,10 +1315,12 @@ public final class ProgramAnalysis<V> {
             }
             next.set(i, after);
         }
-        if (next == null) {
+        if (next == null && !fieldsGrew) {
             return false;
         }
-        target.parameters = Collections.unmodifiableList(next);
+        if (next != null) {
+            target.parameters = Collections.unmodifiableList(next);
+        }
         if (widen) {
             /* Only growth inside recursion counts: calls from outside all come before it. */
             target.changes++;
@@ -1246,12 +1333,13 @@ public final class ProgramAnalysis<V> {
             Info<V> info = infos[member];
             if (info.openReason == null) {
                 info.parameters = unknownParameters(info);
+                info.fields = Map.of();
             }
         }
         for (int member : component) {
             Info<V> info = infos[member];
             for (int site = 0; site < info.callSites.length; site++) {
-                pass(info, site, null, null);
+                pass(info, site, null, Map.of(), null);
             }
         }
     }
@@ -1321,7 +1409,7 @@ public final class ProgramAnalysis<V> {
     private Object[] parameterSnapshot() {
         Object[] snapshot = new Object[infos.length];
         for (Info<V> info : infos) {
-            snapshot[info.index] = info.parameters;
+            snapshot[info.index] = entry(info);
         }
         return snapshot;
     }
@@ -1364,6 +1452,8 @@ public final class ProgramAnalysis<V> {
         int[] callees = NO_METHODS;
         /** This method's parameter table entry: null if never called, an element null if unknown. */
         List<V> parameters;
+        /** The facts on the parameters' fields every call passed; meaningless while {@link #parameters} is null. */
+        Map<FieldFacts.Key, FieldFacts.Fact<V>> fields = Map.of();
         /**
          * This method's return table entry: null if it never returns, or hasn't yet in this phase;
          * meaningless if {@link #returnUnknown}.
@@ -1380,14 +1470,14 @@ public final class ProgramAnalysis<V> {
          * arguments passed to other components then, in order (null where nothing).
          */
         boolean returnAnalyzed;
-        List<V> returnInputs;
+        ParameterEntry<V> returnInputs;
         Object lastReturn;
         /** In this return phase: whether the entry came out as {@link #lastReturn}. */
         boolean returnSame;
         boolean parameterAnalyzed;
-        List<V> parameterInputs;
-        List<V> parameterResult;
-        List<List<V>>[] passed;
+        ParameterEntry<V> parameterInputs;
+        ParameterEntry<V> parameterResult;
+        List<Arguments<V>>[] passed;
         /** Arguments other components passed in this parameter phase, until its component is analyzed. */
         List<Arguments<V>> queued;
 

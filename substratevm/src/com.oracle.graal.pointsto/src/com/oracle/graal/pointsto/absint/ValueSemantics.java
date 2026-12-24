@@ -28,6 +28,7 @@ import jdk.graal.compiler.nodes.AbstractBeginNode;
 import jdk.graal.compiler.nodes.LogicNode;
 import jdk.graal.compiler.nodes.ValueNode;
 import jdk.graal.compiler.nodes.extended.SwitchNode;
+import jdk.vm.ci.meta.ResolvedJavaField;
 import jdk.vm.ci.meta.TriState;
 
 /**
@@ -79,6 +80,20 @@ public interface ValueSemantics<V> {
 
     /** Narrows the switch's inputs through {@code refiner}, knowing that it went to {@code successor}. */
     default void refine(SwitchNode switchNode, AbstractBeginNode successor, Refiner<V> refiner) {
+    }
+
+    /**
+     * What a load of {@code field} gives after a store of a value within {@code value}, or null if
+     * unknown. Not always the value itself: a store to a {@code byte} or {@code boolean} field
+     * truncates an {@code int}.
+     */
+    default V stored(ResolvedJavaField field, V value) {
+        return null;
+    }
+
+    /** The value of the {@code int} constant {@code value}, or null if the domain can't say. */
+    default V intConstant(int value) {
+        return null;
     }
 
     /** The values known at the point being evaluated. */
